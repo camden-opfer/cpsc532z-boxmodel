@@ -2,8 +2,13 @@
 Created: November 2026 by Camden Opfer
 
 A simple box model with one box each for the atmosphere, surface, and land. Parameters are intended to be observable by telescopes, so they include stellar insolation at the TOA of the planet, radius of the exoplanet, and atmospheric composition. While ocean fraction and atmospheric thickness may be hard to measure, they are extremely important to this kind of energy budget model. If applying this model in a exoplanet hunt, it may be worth varying those two variables to see if there's any configuration in which the observable parameters could correspond to a habitable planet.
+
+Assumptions I wish weren't made:
+- Fixed, land and ocean albedos
+- Ideal gas constant of dry air, which essentially assumes N2 is dominant
 """
 import os
+from copy import deepcopy
 import functools
 import numpy as np
 rand = np.random.rand
@@ -46,9 +51,17 @@ sigma = 5.6704E-8 #Wm^-2 K^-4 Stefan-Boltzman constant
 G = 6.674E-11 #m^3 kg^-1 s^-2 Newtonian constant of gravitation
 R_d = 287 #J kg^-1 K^-1 Ideal gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
 paToAtm = 101325 #Pa atm^-1 Conversion factor
+alpha_lnd = 0.25 # Very, very rough estimate for bare silicate rock
+alpha_ocn = 0.06 # Quite reasonable estimate for open ocean
 
 ## Case setup
-def monteCarloParams(n:int = 1) -> dict|ArrayLike:
+def surfGravity(M:float|ArrayLike[float], r:float|ArrayLike[float]) -> float|ArrayLike[float]:
+    """
+    Get's surface gravity based on planetary mass and the gravitational shell theorem (g = GM/r**2). Used in the hydrostatic equation when determining atmospheric thickness.
+    """
+    return G * M/r**2
+
+def monteCarloParams(n:int = 1) -> dict[str, float]|ArrayLike[float]:
     """
     Makes n random sets of parameters describing planets, with each variable constrained by the range set above. Some are randomly sampled following a uniform distribution, while others are distributed from a logarithmic distribution to add more meaningful variety.
     """
@@ -70,14 +83,16 @@ def monteCarloParams(n:int = 1) -> dict|ArrayLike:
     co2 = logSample(range_co2)
     pSurf = linearSample(range_pSurf)
 
+    g = surfGravity(M, r)
+
     if n > 1:
         def hstackPrep(arrIn):
             return np.transpose(np.atleast_2d(arrIn))
 
-        bigOutArr = np.hstack((hstackPrep(s0), hstackPrep(A_ocn), hstackPrep(A_lnd), hstackPrep(co2), hstackPrep(pSurf)))
+        bigOutArr = np.hstack((hstackPrep(s0), hstackPrep(A_ocn), hstackPrep(A_lnd), hstackPrep(g), hstackPrep(co2), hstackPrep(pSurf)))
         return bigOutArr
 
-    return {'s0':s0, 'A_ocn':A_ocn, 'A_lnd':A_lnd, 'r':r, 'M':M, 'co2':co2, 'pSurf':pSurf}
+    return {'s0':s0, 'A_ocn':A_ocn, 'A_lnd':A_lnd, 'g':g, 'co2':co2, 'pSurf':pSurf}
 
 def makeLayers(pSurf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[float]:
     """
@@ -88,11 +103,11 @@ def makeLayers(pSurf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[floa
     return ps
 
 ## Radiation
-def surfGravity(M:float|ArrayLike[float], r:float|ArrayLike[float]) -> float|ArrayLike[float]:
+def stefanBoltzman(T:float|ArrayLike[float]) -> float|ArrayLike[float]:
     """
-    Get's surface gravity based on planetary mass and the gravitational shell theorem (g = GM/r**2). Used in the hydrostatic equation when determining atmospheric thickness.
+    F = sigma * T ** 4
     """
-    return G * M/r**2
+    return sigma * T**4
 
 def layerProperties(pBot:float|ArrayLike[float], pTop:float|ArrayLike[float], T:float|ArrayLike[float], g:float) -> tuple[float|ArrayLike[float], float|ArrayLike[float]]:
     """
@@ -149,7 +164,7 @@ def netAbs(T_emission:float, T_atm:float, P_atm:float, L:float, co2:float, Q:flo
 
     B_incoming = plancksLaw(T_emission, 1/nu) #W m^-3 sr^-1 Spectral radiance
 
-    A = B_incoming * (abs_h2o + abs_co2) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0.1]
+    A = B_incoming * (abs_h2o + abs_co2) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0,1]
 
     return A
 
@@ -160,15 +175,75 @@ def absFromComposition(ps:ArrayLike[float], Ts:ArrayLike[float], T_surf:float, T
     Ls, pMids = layerProperties(ps[:-1], ps[1:], Ts, g)
 
     absorption = np.zeros((2, len(Ts))) # Rows are long- and shortwave radiation respectively. Collumns are layer.
-    for i, T_emission in enumerate([T_surf, T_stellar]):
+    for i, T_emission in enumerate([T_stellar, T_surf]):
         for j, (T_atm, P_atm, L) in enumerate(zip(Ts, pMids, Ls)):
-            absorption[i,j] = netAbs(T_emission, T_atm, P_atm, L, co2, Q) #Dimensionless Normalized absorption amount, will fall in range [0.1]
+            absorption[i,j] = netAbs(T_emission, T_atm, P_atm, L, co2, Q) #Dimensionless Normalized absorption amount, will fall in range [0,1]
 
     return absorption
 
-def boxModelIter(params:dict, init:dict, outFile:str|None = None):
+def columnRadiation(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
+    """
+    Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
+    """
+    cumPenetrateDown = np.cumprod(1-A, axis=-1) #Dimensionless Fraction of F that penetrates to layer n
+
+    flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
+    flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
+    flux_byLayer = flux_cumDown[1:] - flux_cumDown[:-1] #W m^-2 Flux absorbed by each layer
+
+    return flux_byLayer, flux_cumPenetrateDown[-1]
+
+def boxModelIter(params:dict, init:dict, outFile:str|None = None, fullRadiation:tuple[ArrayLike,ArrayLike]|None = None):
     """
     Iterates forward following the system of differential equations, optionally saving the model state to the provided file path.
+
+    Params will have keys s0, A_ocn, A_lnd, g, co2, and pSurf. init will have keys T_atm (list), T_lnd, T_ocn, Q_atm, and Q_surf
     """
-    # TODO This whole function. So, arguably, the actual model
-    # A very nice website that walks through a simpler version: https://www.atmos.albany.edu/facstaff/brose/classes/ATM623_Spring2015/Notes/Lectures/Lecture06%20--%20Elementary%20greenhouse%20models.html
+    if fullRadiation is None:
+        A_lnd = absFromComposition(params['pSurf'], init['T_atm'], init['T_lnd'], params['sT'], params['co2'], init['Q_atm'], params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
+        A_ocn = absFromComposition(params['pSurf'], init['T_atm'], init['T_ocn'], params['sT'], params['co2'], init['Q_atm'], params['g'])
+    else:
+        A_lnd = fullRadiation[0]
+        A_ocn = fullRadiation[1]
+
+    # Compute radiative fluxes
+    sw_atmDown, sw_surfDown = columnRadiation(A_lnd[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
+
+    sw_lndAbs = (1 - alpha_lnd) * sw_surfDown #W m^-2
+    sw_ocnAbs = (1 - alpha_ocn) * sw_surfDown #W m^-2
+    sw_lndUp = sw_surfDown - sw_lndAbs #W m^-2
+    sw_ocnUp = sw_surfDown - sw_ocnAbs #W m^-2
+
+    sw_atmUpLnd, _ = columnRadiation(A_lnd[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpOcn, _ = columnRadiation(A_ocn[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+
+    lw_lndUp = stefanBoltzman(init['T_lnd'])
+    lw_ocnUp = stefanBoltzman(init['T_ocn'])
+
+    sw_atmUpLnd, _ = columnRadiation(A_lnd[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpOcn, _ = columnRadiation(A_ocn[1,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+
+    # TODO Emitted LW by each layer of the atmosphere. Assume A is similar to lnd? ocn? Compute it for each layer?
+
+    # TODO Compute moisture fluxes. General framework:
+    # q_ocn = 0.98 * q_sat(T_surf, P_surf)
+    # q_lnd = beta * q_sat * q_sat(T_surf, P_surf)
+    # Evap = rho_surf * C_E * U * (q_surf - q_atm) #kg m^-2 s^-1. Multiply by area, divide by mass of atmosphere (!!) to get change to q_atm
+    # C_E = bulk moisture transfer coefficient. Get value from https://doi.org/10.1029/2022JD037219
+
+    # Precip = C * (P_top - P_bot) / g #kg m^-2 s^-1
+    # C = max(0, RH - RH_Crit) / tau_p #s^-1
+    # Get RH from q, Clausius-Claperyon(T, P)
+    # tau_p = 3 * 3600 #s Precipitation conversion timescale, three hours
+
+    # Assume constant specific humidity throughout atmosphere, so that it follows log of pressure/only has one flux to compute
+
+    # Misc sources for moisture stuff:
+    # ISCA moisture (too complicated for this model, requires rising air): https://execlim.github.io/Isca/modules/lscale_cond.html
+    # https://doi.org/10.1175/1520-0493(1989)117%3C0536:ASPOLS%3E2.0.CO;2
+    # https://doi.org/10.1029/95JC03205
+
+
+    outState = deepcopy(init) # To be adjusted by fluxes
+
+    return outState, A_lnd, A_ocn

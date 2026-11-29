@@ -18,6 +18,7 @@ rand = np.random.rand
 from numpy.typing import ArrayLike
 import hapi
 
+
 ## Model Parameters
 # Earth-like parameters
 earth_s0 = 1361/4 #W m^-2
@@ -26,7 +27,7 @@ earth_r = 6.371E6 #m Authalic radius of Earth (gives the right surface area), ta
 earth_M = 5.972E24 #kg Mass of Earth, taken from https://nssdc.gsfc.nasa.gov/planetary/factsheet/earthfact.html
 earth_fracOcn = 0.708 #Dimenstionless Fraction of Earth covered in ocean
 earth_co2 = 3.9E-4 #kgkg^-1 Atmospheric CO2 concentration (ish)
-earth_pSurf = 1 #atm Mean sea level pressure
+earth_pSurf = 101325 #Pa Mean sea level pressure
 
 # Parameter ranges
 range_s0 = (1E2, 1E4) #W m^-2
@@ -35,7 +36,7 @@ range_r = (1E5, 1E8) #m
 range_M = (1E18, 1E30) #kg
 range_fracOcn = (0, 1) #Dimensionless
 range_co2 = (0, 1E-3) #ppm atmospheric CO2
-range_pSurf = (0.7, 1.3) #atm Surface pressure
+range_pSurf = (7E4, 1.3E5) #Pa Surface pressure
 
 # Initial conditions (Earth-like)
 # TODO Determine what actually happens for Earth
@@ -43,8 +44,7 @@ init_Tatm = 200
 init_Tsurf = 250
 init_Tocn = 250
 
-init_Qatm = 1E-3 #kg kg^-1 Concentration of atmospheric water vapour
-init_Qsurf = 0 # Land moisture TODO Figure out what variety of moisture to use for surface
+init_Qatm = 1E-3 #kg kg^-1 Specific humidity
 
 ## Universal Constants
 c = 2.99E8 #m s^-1 Speed of light in a vacuum
@@ -52,17 +52,209 @@ k_b = 1.381E-23 #J K^-1 Boltzmann constant
 h = 6.626E-34 #J Hz^-1 Planck constant
 sigma = 5.6704E-8 #Wm^-2 K^-4 Stefan-Boltzman constant
 G = 6.674E-11 #m^3 kg^-1 s^-2 Newtonian constant of gravitation
-R_d = 287 #J kg^-1 K^-1 Ideal gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
-# TODO Get R_v for use when applying heat fluxes
-paToAtm = 101325 #Pa atm^-1 Conversion factor
-alpha_lnd = 0.25 # Very, very rough estimate for bare silicate rock
-alpha_ocn = 0.06 # Quite reasonable estimate for open ocean
-# TODO Get surface heat capacities of land, ocean for use when applying heat fluxes
+R_d = 287 #J kg^-1 K^-1 Dry air gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
+_R_v = 461 #J kg^-1 K^-1 Water vapor gas constant
+_epsilon = R_d / _R_v #Dimensionless Used to convert between dry and wet pressures
+# M_d = 28.97 #g mol^-1 Molar mass of dry air # NOTE This assumes a pretty Earth-like atmospheric composition. Only used in precip calculations, so not *too* bad
+# M_v = 18.015 #g mol^-1 Molar mass of water
+# epsilon2 = M_d / M_v #Dimensionless Used to convert between wet and dry masses
+_L_v = 2.50 * 10**6 #J kg^-1
+paToAtm = 1/101325 #atm Pa^-1 Conversion factor
+alpha_lnd = 0.25 #Dimensionless Very, very rough estimate of albedo for bare silicate rock
+alpha_ocn = 0.06 #Dimensionless Open ocean albedo
+_Cp_d = 1004 #J kg^-1 K^-1 Specific heat capacity of dry air
+_Cp_v = 1840 #J kg^-1 K^-1 Specific heat capacity of water
+_C_H = 1.5E-3 #Dimensionless Bulk transfer coefficient of heat. Arguably a bit high for ocean, and this value varies over land in reality
+beta_ocn = 0.98 #Dimensionless The ratio C_E/C_H for ocean, close to 1 since the ocean is saturated
+beta_lnd = 0.001 #Dimensionless The ratio C_E/C_H for land, close to 0 since there's no vegetation/soil to trap moisture
+_lambda_p = 3 #Dimensionless Constant defining the power decay of specific humidity with pressure
+
+
+## Radiation
+def stefanBoltzman(T:float|ArrayLike[float]) -> float|ArrayLike[float]:
+    """
+    F = sigma * T ** 4
+    """
+    return sigma * T**4
+
+def layerProperties(P_bot:float|ArrayLike[float], P_top:float|ArrayLike[float], T:float|ArrayLike[float], g:float) -> tuple[float|ArrayLike[float], float|ArrayLike[float]]:
+    """
+    Uses the hydrostatic equation (dP/dz = -rho g) to determine the vertical thickness of atmosphere between two pressure levels. Input should satisfy p2 < p1 so that p2 is higher in the column, otherwise a negative thickness will be provided. Also returns pressure at the middle of the column.
+    """
+    pBot_pa, pTop_pa = P_bot, P_top
+    pMid = (pBot_pa + pTop_pa) / 2 #Pa
+    rhoMid = pMid / (R_d * T) #kg m^-3
+    Ls = -rhoMid * g / (pTop_pa - pBot_pa) #m
+    return Ls, pMid
+
+def layerQ(Q_surf:float, P_atm:ArrayLike, lambda_p:float = _lambda_p) -> ArrayLike:
+    """
+    Follows equation 8b of https://doi.org/10.1175/1520-0450(2000)039%3C1059:EMPUAM%3E2.0.CO;2 to give a column of specific humidity values (kg kg^-1) from the surface humidity and column pressure values.
+    """
+    return Q_surf * (P_atm / P_atm[0])**lambda_p
+
+def plancksLaw(T:float|ArrayLike[float], wavelength:float|ArrayLike[float]) -> float|ArrayLike[float]:
+    """
+    Computes Planck's law to give the amount of radiation at a given wavelength. See https://topex.ucsd.edu/rs/radiation.pdf
+    """
+    B = 2 * h * c**2 / (wavelength**5 * np.exp(h * c/(wavelength * k_b * T) - 1)) #W m^-3 sr^-1 Spectral radiance
+    return B
+
+# Set global objects that have more meaningful values assigned by hapiInit()
+hapiStarted = False
+def getAbsCoeffs(): return None
+
+def hapiInit(nu_min:int|float=100, nu_max:int|float=1E5, nu_step:int=10):
+    """
+    Fetches relevant data from the HITRAN API (HAPI) and prepares a function for retrieving particular values stored in 
+    """
+    hitranRoot = os.path.join(os.path.expanduser('~'), 'hitran-api_data')
+    hapi.db_begin(hitranRoot)
+    hapi.fetch('H2O',1,1,nu_min,nu_max)
+    hapi.fetch('CO2',1,1,nu_min,nu_max)
+
+    global getAbsCoeffs
+    getAbsCoeffs = functools.partial(hapi.absorptionCoefficient_Lorentz, WavenumberRange=(nu_min, nu_max), WavenumberStep=nu_step, HITRAN_units=False) # HITRAN_units=False means coefficients will be in cm^-1, as required by hapi.absorptionspectrum
+
+    global hapiStarted
+    hapiStarted = True
+
+def netAbs(T_emission:float, T_atm:float, P_atm:float, L:float, co2:float, Q:float) -> tuple[float, float]:
+    """
+    Calculates the absorption coefficient for a layer of the atmosphere. Uses Lorentz absorption coefficients in Beer's Law (I = I_0 * e**(-mu * d)), following section 4.4 of the Hitran documentation (https://hitran.org/static/hapi/hapi_manual.pdf)
+    """
+    if not hapiStarted:
+        hapiInit()
+
+    P_atm *= paToAtm
+
+    environment_h2o = {"T": T_atm, "p": P_atm * Q}
+    environment_co2 = {"T": T_atm, "p": P_atm * co2}
+
+    # Get absorption coefficients in cm^-1
+    nu, absCoeff_h2o = getAbsCoeffs(SourceTables="H2O", Environment=environment_h2o)
+    _, absCoeff_co2 = getAbsCoeffs(SourceTables="CO2", Environment=environment_co2)
+
+    # Apply physical absorption coefficients to layer of thickness L
+    _, abs_h2o = hapi.absorptionSpectrum(nu, absCoeff_h2o, Environment={'l':L})
+    _, abs_co2 = hapi.absorptionSpectrum(nu, absCoeff_co2, Environment={'l':L})
+
+    B_incoming = plancksLaw(T_emission, 1/nu) #W m^-3 sr^-1 Spectral radiance
+
+    A = B_incoming * (abs_h2o + abs_co2) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0,1]
+
+    return A
+
+def absFromComposition(ps:ArrayLike[float], T_layers:ArrayLike[float], T_emissions:ArrayLike[float], co2:float, Q:float, g:float):
+    """
+    Gets the absorption coefficient of both short- and longwave radiation for each layer of the atmosphere.
+    """
+    Ls, pMids = layerProperties(ps[:-1], ps[1:], T_layers, g)
+
+    absorption = np.zeros((2, len(T_layers))) # Rows are long- and shortwave radiation respectively. Columns are layer.
+    for i, T_emission in enumerate(T_emissions):
+        for j, (T_atm, P_atm, L) in enumerate(zip(T_layers, pMids, Ls)):
+            absorption[i,j] = netAbs(T_emission, T_atm, P_atm, L, co2, Q) #Dimensionless Normalized absorption amount, will fall in range [0,1]
+
+    return absorption
+
+def columnRad_fromEnd(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
+    """
+    Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
+    """
+    cumPenetrateDown = np.cumprod(1-A) #Dimensionless Fraction of F that penetrates to layer n
+
+    flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
+    flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
+    flux_byLayer = flux_cumDown[1:] - flux_cumDown[:-1] #W m^-2 Flux absorbed by each layer
+
+    return flux_byLayer, flux_cumPenetrateDown[-1]
+
+def columnRad_fromAtm(A: ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[float],float]:
+    """
+    Computes the net latent heat flux at each level of the atmosphere caused by the ith layer, which has temperature T_i. Also returns the radiation emitted by layer i that is incident on the surface. Since the surface is assumed to be a perfect emitter of longwave(-ish) radiation, Kirchoff's Law says it will also fully absorb this flux, simplifying things considerably.
+    """
+    lw_eachDirection = stefanBoltzman(T_i)
+
+    if i > 0:
+        bot, lw_toSurf = columnRad_fromEnd(A[:i], lw_eachDirection)
+    else:
+        bot = []
+        lw_toSurf = lw_eachDirection
+
+    mid = [2 * lw_eachDirection]
+
+    if i < len(A):
+        top, _ = columnRad_fromEnd(A[i:], lw_eachDirection)
+    else:
+        top = []
+
+    lw_byLayer = np.array(bot + mid + top)
+    return lw_byLayer, lw_toSurf
+
+
+## Turbulence & Moisture
+# Turbulent fluxes are largely taken from https://doi.org/10.1175/1520-0469(1992)049%3C2183:SOTBTC%3E2.0.CO;2
+# Does not assume life actually exists, so evaporation over land is very tiny with the idea that runoff is near-instant. This leads to a big P-E discrepancy between ocean and land, and a resultant difference of latent heat flux.
+def clausiusClapeyron(T:float|ArrayLike, L:float = _L_v, R_v:float = _R_v, e_0:float = 6.113, T_0:float = 273.15) -> float|ArrayLike:
+    """
+    Computes the Clausius Claperyon equation e = e_0 * exp(L/R_V * (1/T_0 - 1/T)) to find (saturation) vapour pressure based on (dew point) temperature in Kelven (T) and physical constants L, T_0, and R_v. Output units are Pa.
+    """
+    return e_0 * np.exp(L / R_v * (1 / T_0 - 1 / T))
+
+def satVapourPressure(T:float|ArrayLike, P:float, epsilon:float = _epsilon) -> float|ArrayLike:
+    """
+    Use the Clausius-Claperyon relation and converts the output to specific humidity.
+    """
+    e_s = clausiusClapeyron(T) #kg kg^-1
+    return epsilon * e_s/(P - e_s)
+
+def moistHeatCapacity(Q:float|ArrayLike, Cp_d:float = _Cp_d, Cp_v:float = _Cp_v) -> float|ArrayLike:
+    """
+    Finds the moist heat capacity of air by applying the heat capacities of dry atmosphere and water proprtionately to their respective concentrations. Output matches units of the input Cp_d and Cp_v (usually J kg^-1 K^-1).
+    """
+    return (1 - Q) * Cp_d + Q * Cp_v
+
+def sensibleHeat(T_surf:float, T_ref:float, u_ref:float, rho:float, Cp:float, C_H:float = _C_H) -> float:
+    """
+    Crudely estimates sensible heat flux with bulk properties (temperature and wind) and transfer coefficient (C_H). Output units are W m^-2.
+    """
+    return Cp * rho * C_H * u_ref * (T_surf - T_ref)
+
+def evaporation(T_surf:float, P_surf:float, Q_surf:float, u_ref:float, rho:float, Cp:float, lnd:bool = True) -> float:
+    """
+    Crudely estimates latent flux with bulk properties (temperature and wind) and transfer coefficient (C_H). Output units are kg m^-2 s^-1. Can be converted to latent *heat* flux by multiplying by L_v.
+    """
+    if lnd:
+        beta = beta_lnd #Dimensionless
+    else:
+        beta = beta_ocn #Dimensionless
+    C_E = _C_H * beta #Dimensionless
+
+    q_s = satVapourPressure(T_surf, P_surf) #kg kg^-1
+
+    return Cp * rho * C_E * u_ref * (q_s - Q_surf)
+
+def precipitation(T_atm:ArrayLike, Q_surf:float, P_atm:ArrayLike, g:float, r_c:float=0.7, tau_c:float = 43200, lambda_p:float = _lambda_p) -> float:
+    """
+    Computes precipitation rate in kg m^-2s^-1. Uses the Betts-Miller parameterization, which is the ISCA precipitation scheme (https://execlim.github.io/Isca/modules/convection_simple_betts_miller.html, https://doi.org/10.1175/JAS3935.1)
+    """
+    # W = 1/g * np.trapezoid(Q_atm, P_atm) #kg m^-2
+    W = Q_surf * P_atm[0] / (g * (lambda_p + 1)) # With the simple, power-law distribution of water vapour, the integral can be solved analytically
+
+    Q_star = satVapourPressure(T_atm, P_atm) #kg kg^-1
+    q_star = Q_star / (1 + Q_star) #kg kg^-1
+
+    W_star = 1/g * np.trapezoid(q_star, P_atm) #kg m^-2
+
+    P = max(0, W - r_c * W_star)/tau_c #kg m^-2 s^-1
+
+    return P
 
 ## Case setup
 def surfGravity(M:float|ArrayLike[float], r:float|ArrayLike[float]) -> float|ArrayLike[float]:
     """
-    Get's surface gravity based on planetary mass and the gravitational shell theorem (g = GM/r**2). Used in the hydrostatic equation when determining atmospheric thickness.
+    Get's surface gravity based on planetary mass and the gravitational shell theorem (g = GM/r**2). Used in the hydrostatic equation when determining atmospheric thickness. Output is in m s^-2.
     """
     return G * M/r**2
 
@@ -107,119 +299,8 @@ def makeLayers(pSurf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[floa
 
     return ps
 
-## Radiation
-def stefanBoltzman(T:float|ArrayLike[float]) -> float|ArrayLike[float]:
-    """
-    F = sigma * T ** 4
-    """
-    return sigma * T**4
 
-def layerProperties(pBot:float|ArrayLike[float], pTop:float|ArrayLike[float], T:float|ArrayLike[float], g:float) -> tuple[float|ArrayLike[float], float|ArrayLike[float]]:
-    """
-    Uses the hydrostatic equation (dP/dz = -rho g) to determine the vertical thickness of atmosphere between two pressure levels. Input should satisfy p2 < p1 so that p2 is higher in the column, otherwise a negative thickness will be provided. Also returns
-    """
-    pBot_pa, pTop_pa = pBot * paToAtm, pTop * paToAtm #Pa from atm
-    pMid = (pBot_pa + pTop_pa) / 2 #Pa
-    rhoMid = pMid / (R_d * T) #kg m^-3
-    Ls = -rhoMid * g / (pTop_pa - pBot_pa) #m
-    return Ls, pMid/paToAtm
-
-def plancksLaw(T:float|ArrayLike[float], wavelength:float|ArrayLike[float]) -> float|ArrayLike[float]:
-    """
-    Computes Planck's law to give the amount of radiation at a given wavelength. See https://topex.ucsd.edu/rs/radiation.pdf
-    """
-    B = 2 * h * c**2 / (wavelength**5 * np.exp(h * c/(wavelength * k_b * T) - 1)) #W m^-3 sr^-1 Spectral radiance
-    return B
-
-# Set global objects that have more meaningful values assigned by hapiInit()
-hapiStarted = False
-def getAbsCoeffs(): return None
-
-def hapiInit(nu_min:int|float=100, nu_max:int|float=1E5, nu_step:int=10):
-    """
-    Fetches relevant data from the HITRAN API (HAPI) and prepares 
-    """
-    hapi.db_begin(os.path.join('~', 'hitran-api_data'))
-    hapi.fetch('H2O',1,1,nu_min,nu_max)
-    hapi.fetch('CO2',1,1,nu_min,nu_max)
-
-    global getAbsCoeffs
-    getAbsCoeffs = functools.partial(hapi.absorptionCoefficient_Lorentz, WavenumberRange=(nu_min, nu_max), WavenumberStep=nu_step, HITRAN_units=False) # HITRAN_units=False means coefficients will be in cm^-1, as required by hapi.absorptionspectrum
-
-    global hapiStarted
-    hapiStarted = True
-
-def netAbs(T_emission:float, T_atm:float, P_atm:float, L:float, co2:float, Q:float) -> tuple[float, float]:
-    """
-    Calculates the absorption coefficient for a layer of the atmosphere.
-    """
-    if not hapiStarted:
-        hapiInit()
-
-    environment_h2o = {"T": T_atm, "p": P_atm * Q}
-    environment_co2 = {"T": T_atm, "p": P_atm * co2}
-
-    # Get absorption coefficients in cm^-1
-    nu, absCoeff_h2o = getAbsCoeffs(SourceTables="H2O", Environment=environment_h2o)
-    _, absCoeff_co2 = getAbsCoeffs(SourceTables="CO2", Environment=environment_co2)
-
-    # Apply physical absorption coefficients to layer of thickness L
-    _, abs_h2o = hapi.absorptionSpectrum(nu, absCoeff_h2o, Environment={'l':L})
-    _, abs_co2 = hapi.absorptionSpectrum(nu, absCoeff_co2, Environment={'l':L})
-
-    B_incoming = plancksLaw(T_emission, 1/nu) #W m^-3 sr^-1 Spectral radiance
-
-    A = B_incoming * (abs_h2o + abs_co2) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0,1]
-
-    return A
-
-def absFromComposition(ps:ArrayLike[float], T_layers:ArrayLike[float], T_emissions:ArrayLike[float], co2:float, Q:float, g:float):
-    """
-    Gets the absorption coefficient of both short- and longwave radiation for each layer of the atmosphere.
-    """
-    Ls, pMids = layerProperties(ps[:-1], ps[1:], T_layers, g)
-
-    absorption = np.zeros((2, len(T_layers))) # Rows are long- and shortwave radiation respectively. Collumns are layer.
-    for i, T_emission in enumerate(T_emissions):
-        for j, (T_atm, P_atm, L) in enumerate(zip(T_layers, pMids, Ls)):
-            absorption[i,j] = netAbs(T_emission, T_atm, P_atm, L, co2, Q) #Dimensionless Normalized absorption amount, will fall in range [0,1]
-
-    return absorption
-
-def columnRad_fromEnd(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
-    """
-    Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
-    """
-    cumPenetrateDown = np.cumprod(1-A) #Dimensionless Fraction of F that penetrates to layer n
-
-    flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
-    flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
-    flux_byLayer = flux_cumDown[1:] - flux_cumDown[:-1] #W m^-2 Flux absorbed by each layer
-
-    return flux_byLayer, flux_cumPenetrateDown[-1]
-
-def columnRad_fromAtm(A: ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[float],float]:
-    """
-    Computes the net latent heat flux at each level of the atmosphere caused by the ith layer, which has temperature T_i. Also returns the radiation emitted by layer i that is incident on the surface.
-    """
-    lw_eachDirection = stefanBoltzman(T_i)
-
-    if i > 0:
-        bot, lw_toSurf = columnRad_fromEnd(A[:i], lw_eachDirection)
-    else:
-        bot = []
-        lw_toSurf = lw_eachDirection
-
-    mid = [2 * lw_eachDirection]
-
-    if i < len(A):
-        top, _ = columnRad_fromEnd(A[i:], lw_eachDirection)
-    else:
-        top = []
-
-    lw_byLayer = np.array(bot + mid + top)
-    return lw_byLayer, lw_toSurf
-
+## Box Model
 def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLike|None = None) -> tuple[dict,ArrayLike]:
     """
     Iterates forward following the system of differential equations, optionally saving the model state to the provided file path.
@@ -228,7 +309,8 @@ def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLik
     """
     if A_all is None:
         T_emissions = [params['T_stellar'], init['T_lnd'], init['T_ocn']] + init['T_atm'].tolist()
-        A_all = absFromComposition(params['pSurf'], init['T_atm'], T_emissions, params['co2'], init['Q_atm'], params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
+        Q_atm = layerQ(init['Q_atm'], makeLayers(init['pSurf'])) # TODO Fix this terrible way of using default parameters with no way to change them
+        A_all = absFromComposition(params['pSurf'], init['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
 
     # Radiative fluxes originating from stellar or surface emissions
     sw_atmDown, sw_surfDown = columnRad_fromEnd(A_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
@@ -255,27 +337,7 @@ def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLik
         lw_atmFromAtm += lw_atmFromI
         lw_surfFromAtm += lw_surfFromI
 
-    # TODO Compute moisture fluxes. General framework:
-    # q_ocn = 0.98 * q_sat(T_surf, P_surf)
-    # q_lnd = beta * q_sat * q_sat(T_surf, P_surf)
-    # Evap = rho_surf * C_E * U * (q_surf - q_atm) #kg m^-2 s^-1. Multiply by area, divide by mass of atmosphere (!!) to get change to q_atm
-    # C_E = bulk moisture transfer coefficient. Get value from https://doi.org/10.1029/2022JD037219
-    # U = wind speed. Use 6ms^-1 for ocean, 3ms^-1 for land
-
-    # Precip = C * (P_top - P_bot) / g #kg m^-2 s^-1
-    # C = max(0, RH - RH_Crit) / tau_p #s^-1
-    # Get RH from q, Clausius-Claperyon(T, P)
-    # tau_p = 3 * 3600 #s Precipitation conversion timescale, three hours
-
-    # Assume constant specific humidity throughout atmosphere, so that it follows log of pressure/only has one flux to compute
-
-    # Do a latent heat flux between the surface and first layer of the atmosphere to avoid self-discrepancies
-
-    # Misc sources for moisture stuff:
-    # ISCA moisture (too complicated for this model, requires rising air): https://execlim.github.io/Isca/modules/lscale_cond.html
-    # https://doi.org/10.1175/1520-0493(1989)117%3C0536:ASPOLS%3E2.0.CO;2
-    # https://doi.org/10.1029/95JC03205
-
+    # TODO Compute moisture, turbulent fluxes
 
     # TODO Net energy fluxes (radiative + latent heat)
 

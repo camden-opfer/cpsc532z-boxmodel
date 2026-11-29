@@ -7,6 +7,9 @@ Assumptions I wish weren't made:
 - Fixed, land and ocean albedos
 - Ideal gas constant of dry air, which essentially assumes N2 is dominant
 """
+
+# TODO Differentiate between area and absorbtivity
+
 import os
 from copy import deepcopy
 import functools
@@ -50,9 +53,11 @@ h = 6.626E-34 #J Hz^-1 Planck constant
 sigma = 5.6704E-8 #Wm^-2 K^-4 Stefan-Boltzman constant
 G = 6.674E-11 #m^3 kg^-1 s^-2 Newtonian constant of gravitation
 R_d = 287 #J kg^-1 K^-1 Ideal gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
+# TODO Get R_v for use when applying heat fluxes
 paToAtm = 101325 #Pa atm^-1 Conversion factor
 alpha_lnd = 0.25 # Very, very rough estimate for bare silicate rock
 alpha_ocn = 0.06 # Quite reasonable estimate for open ocean
+# TODO Get surface heat capacities of land, ocean for use when applying heat fluxes
 
 ## Case setup
 def surfGravity(M:float|ArrayLike[float], r:float|ArrayLike[float]) -> float|ArrayLike[float]:
@@ -168,24 +173,24 @@ def netAbs(T_emission:float, T_atm:float, P_atm:float, L:float, co2:float, Q:flo
 
     return A
 
-def absFromComposition(ps:ArrayLike[float], Ts:ArrayLike[float], T_surf:float, T_stellar:float, co2:float, Q:float, g:float):
+def absFromComposition(ps:ArrayLike[float], T_layers:ArrayLike[float], T_emissions:ArrayLike[float], co2:float, Q:float, g:float):
     """
     Gets the absorption coefficient of both short- and longwave radiation for each layer of the atmosphere.
     """
-    Ls, pMids = layerProperties(ps[:-1], ps[1:], Ts, g)
+    Ls, pMids = layerProperties(ps[:-1], ps[1:], T_layers, g)
 
-    absorption = np.zeros((2, len(Ts))) # Rows are long- and shortwave radiation respectively. Collumns are layer.
-    for i, T_emission in enumerate([T_stellar, T_surf]):
-        for j, (T_atm, P_atm, L) in enumerate(zip(Ts, pMids, Ls)):
+    absorption = np.zeros((2, len(T_layers))) # Rows are long- and shortwave radiation respectively. Collumns are layer.
+    for i, T_emission in enumerate(T_emissions):
+        for j, (T_atm, P_atm, L) in enumerate(zip(T_layers, pMids, Ls)):
             absorption[i,j] = netAbs(T_emission, T_atm, P_atm, L, co2, Q) #Dimensionless Normalized absorption amount, will fall in range [0,1]
 
     return absorption
 
-def columnRadiation(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
+def columnRad_fromEnd(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
     """
     Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
     """
-    cumPenetrateDown = np.cumprod(1-A, axis=-1) #Dimensionless Fraction of F that penetrates to layer n
+    cumPenetrateDown = np.cumprod(1-A) #Dimensionless Fraction of F that penetrates to layer n
 
     flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
     flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
@@ -193,43 +198,69 @@ def columnRadiation(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float
 
     return flux_byLayer, flux_cumPenetrateDown[-1]
 
-def boxModelIter(params:dict, init:dict, outFile:str|None = None, fullRadiation:tuple[ArrayLike,ArrayLike]|None = None):
+def columnRad_fromAtm(A: ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[float],float]:
+    """
+    Computes the net latent heat flux at each level of the atmosphere caused by the ith layer, which has temperature T_i. Also returns the radiation emitted by layer i that is incident on the surface.
+    """
+    lw_eachDirection = stefanBoltzman(T_i)
+
+    if i > 0:
+        bot, lw_toSurf = columnRad_fromEnd(A[:i], lw_eachDirection)
+    else:
+        bot = []
+        lw_toSurf = lw_eachDirection
+
+    mid = [2 * lw_eachDirection]
+
+    if i < len(A):
+        top, _ = columnRad_fromEnd(A[i:], lw_eachDirection)
+    else:
+        top = []
+
+    lw_byLayer = np.array(bot + mid + top)
+    return lw_byLayer, lw_toSurf
+
+def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLike|None = None) -> tuple[dict,ArrayLike]:
     """
     Iterates forward following the system of differential equations, optionally saving the model state to the provided file path.
 
     Params will have keys s0, A_ocn, A_lnd, g, co2, and pSurf. init will have keys T_atm (list), T_lnd, T_ocn, Q_atm, and Q_surf
     """
-    if fullRadiation is None:
-        A_lnd = absFromComposition(params['pSurf'], init['T_atm'], init['T_lnd'], params['sT'], params['co2'], init['Q_atm'], params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
-        A_ocn = absFromComposition(params['pSurf'], init['T_atm'], init['T_ocn'], params['sT'], params['co2'], init['Q_atm'], params['g'])
-    else:
-        A_lnd = fullRadiation[0]
-        A_ocn = fullRadiation[1]
+    if A_all is None:
+        T_emissions = [params['T_stellar'], init['T_lnd'], init['T_ocn']] + init['T_atm'].tolist()
+        A_all = absFromComposition(params['pSurf'], init['T_atm'], T_emissions, params['co2'], init['Q_atm'], params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
 
-    # Compute radiative fluxes
-    sw_atmDown, sw_surfDown = columnRadiation(A_lnd[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
+    # Radiative fluxes originating from stellar or surface emissions
+    sw_atmDown, sw_surfDown = columnRad_fromEnd(A_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
 
     sw_lndAbs = (1 - alpha_lnd) * sw_surfDown #W m^-2
     sw_ocnAbs = (1 - alpha_ocn) * sw_surfDown #W m^-2
     sw_lndUp = sw_surfDown - sw_lndAbs #W m^-2
     sw_ocnUp = sw_surfDown - sw_ocnAbs #W m^-2
 
-    sw_atmUpLnd, _ = columnRadiation(A_lnd[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
-    sw_atmUpOcn, _ = columnRadiation(A_ocn[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpLnd, _ = columnRad_fromEnd(A_all[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpOcn, _ = columnRad_fromEnd(A_all[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
     lw_lndUp = stefanBoltzman(init['T_lnd'])
     lw_ocnUp = stefanBoltzman(init['T_ocn'])
 
-    sw_atmUpLnd, _ = columnRadiation(A_lnd[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
-    sw_atmUpOcn, _ = columnRadiation(A_ocn[1,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    lw_atmUpLnd, _ = columnRad_fromEnd(A_all[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    lw_atmUpOcn, _ = columnRad_fromEnd(A_all[2,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
-    # TODO Emitted LW by each layer of the atmosphere. Assume A is similar to lnd? ocn? Compute it for each layer?
+    # Readiative fluxes originating from atmospheric emissions
+    lw_atmFromAtm = np.zeros(len(init['T_atm']))
+    lw_surfFromAtm = 0
+    for i, (A_i, T_i) in enumerate(zip(A_all[2:], init['T_atm'])):
+        lw_atmFromI, lw_surfFromI = columnRad_fromAtm(A_i, i, T_i)
+        lw_atmFromAtm += lw_atmFromI
+        lw_surfFromAtm += lw_surfFromI
 
     # TODO Compute moisture fluxes. General framework:
     # q_ocn = 0.98 * q_sat(T_surf, P_surf)
     # q_lnd = beta * q_sat * q_sat(T_surf, P_surf)
     # Evap = rho_surf * C_E * U * (q_surf - q_atm) #kg m^-2 s^-1. Multiply by area, divide by mass of atmosphere (!!) to get change to q_atm
     # C_E = bulk moisture transfer coefficient. Get value from https://doi.org/10.1029/2022JD037219
+    # U = wind speed. Use 6ms^-1 for ocean, 3ms^-1 for land
 
     # Precip = C * (P_top - P_bot) / g #kg m^-2 s^-1
     # C = max(0, RH - RH_Crit) / tau_p #s^-1
@@ -238,12 +269,26 @@ def boxModelIter(params:dict, init:dict, outFile:str|None = None, fullRadiation:
 
     # Assume constant specific humidity throughout atmosphere, so that it follows log of pressure/only has one flux to compute
 
+    # Do a latent heat flux between the surface and first layer of the atmosphere to avoid self-discrepancies
+
     # Misc sources for moisture stuff:
     # ISCA moisture (too complicated for this model, requires rising air): https://execlim.github.io/Isca/modules/lscale_cond.html
     # https://doi.org/10.1175/1520-0493(1989)117%3C0536:ASPOLS%3E2.0.CO;2
     # https://doi.org/10.1029/95JC03205
 
 
+    # TODO Net energy fluxes (radiative + latent heat)
+
+
     outState = deepcopy(init) # To be adjusted by fluxes
 
-    return outState, A_lnd, A_ocn
+    return outState, A_all
+
+def boxModel(n:int, outDir:str):
+    """
+    Driver for the box model
+    """
+
+    # TODO Use monteCarloParams() to set up n cases
+
+    # TODO Use boxModelIter() to iterate forward until equilibrium or some cap of timesteps

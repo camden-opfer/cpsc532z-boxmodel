@@ -13,6 +13,7 @@ Assumptions I wish weren't made:
 import os
 from copy import deepcopy
 import functools
+from warnings import warn
 import numpy as np
 rand = np.random.rand
 from numpy.typing import ArrayLike
@@ -38,13 +39,12 @@ range_fracOcn = (0, 1) #Dimensionless
 range_co2 = (0, 1E-3) #ppm atmospheric CO2
 range_pSurf = (7E4, 1.3E5) #Pa Surface pressure
 
-# Initial conditions (Earth-like)
-# TODO Determine what actually happens for Earth
-init_Tatm = 200
+# Initial conditions (vaguely Earth-like)
+init_Tatm = [240, 230, 220, 200]
 init_Tsurf = 250
 init_Tocn = 250
-
-init_Qsurf = 1E-3 #kg kg^-1 Specific humidity
+init_Qsurf = 1E-3 #kg kg^-1 Surface specific humidity
+init = {'T_lnd':init_Tatm, 'T_surf':init_Tsurf, 'T_atm':init_Tatm, 'Q_surf':init_Qsurf}
 
 ## Universal Constants
 c = 2.99E8 #m s^-1 Speed of light in a vacuum
@@ -61,6 +61,8 @@ alpha_lnd = 0.25 #Dimensionless Very, very rough estimate of albedo for bare sil
 alpha_ocn = 0.06 #Dimensionless Open ocean albedo
 _Cp_d = 1004 #J kg^-1 K^-1 Specific heat capacity of dry air
 _Cp_v = 1840 #J kg^-1 K^-1 Specific heat capacity of water
+Cp_lnd = 1E6 #J m^-2 K^-1 Specific heat of land NOTE This could vary quite a bit, but is accurate for a dry, rocky surface
+Cp_ocn = 3E8 #J m^-2 K^-1Specific heat of ocean
 _C_H = 1.5E-3 #Dimensionless Bulk transfer coefficient of heat. Arguably a bit high for ocean, and this value varies over land in reality
 beta_ocn = 0.98 #Dimensionless The ratio C_E/C_H for ocean, close to 1 since the ocean is saturated
 beta_lnd = 0.001 #Dimensionless The ratio C_E/C_H for land, close to 0 since there's no vegetation/soil to trap moisture
@@ -282,7 +284,7 @@ def surfGravity(M:float|ArrayLike[float], r:float|ArrayLike[float]) -> float|Arr
     """
     return G * M/r**2
 
-def monteCarloParams(n:int = 1) -> dict[str, float]|ArrayLike[float]:
+def monteCarloParams(n:int = 1) -> dict[str, float]|list[dict[str, float]]:
     """
     Makes n random sets of parameters describing planets, with each variable constrained by the range set above. Some are randomly sampled following a uniform distribution, while others are distributed from a logarithmic distribution to add more meaningful variety.
     """
@@ -295,25 +297,27 @@ def monteCarloParams(n:int = 1) -> dict[str, float]|ArrayLike[float]:
         logDiff_var = np.log(range_var[1]) - logMin_var
         return np.exp(rand(n) * logDiff_var + logMin_var)
 
-    s0 = logSample(range_s0)
-    r = logSample(range_r)
-    M = logSample(range_M)
-    A = np.pi * r**2
-    fracOcn = linearSample(range_fracOcn)
-    A_ocn, A_lnd = A * fracOcn, A * (1 - fracOcn)
-    co2 = logSample(range_co2)
-    P_surf = linearSample(range_pSurf)
+    s0s = logSample(range_s0)
+    sTs = linearSample(range_sT)
+    rs = logSample(range_r)
+    Ms = logSample(range_M)
+    fracOcns = linearSample(range_fracOcn)
+    co2s = logSample(range_co2)
+    P_surfs = linearSample(range_pSurf)
 
-    g = surfGravity(M, r)
+    As = np.pi * rs**2
+    A_ocns, A_lnds = As * fracOcns, As * (1 - fracOcns)
+    gs = surfGravity(Ms, rs)
 
-    if n > 1:
-        def hstackPrep(arrIn):
-            return np.transpose(np.atleast_2d(arrIn))
+    params = [{'s0':s0s[0], 'T_stellar':sTs[0], 'A_ocn':A_ocns[0], 'A_lnd':A_lnds[0], 'g':gs[0], 'co2':co2s[0], 'P_surf':P_surfs[0]}] * n # Allocate memory for list with n param dicts
 
-        bigOutArr = np.hstack((hstackPrep(s0), hstackPrep(A_ocn), hstackPrep(A_lnd), hstackPrep(g), hstackPrep(co2), hstackPrep(P_surf)))
-        return bigOutArr
+    if n == 1:
+        return params[0]
 
-    return {'s0':s0, 'A_ocn':A_ocn, 'A_lnd':A_lnd, 'g':g, 'co2':co2, 'P_surf':P_surf}
+    for i, (s0, sT, A_ocn, A_lnd, g, co2, P_surf) in enumerate(zip(s0s[1:], sTs[1:], A_ocns[1:], A_lnds[1:], gs[1:], co2s[1:], P_surfs[1:])):
+        params[i] = {'s0':s0, 'T_stellar':sT, 'A_ocn':A_ocn, 'A_lnd':A_lnd, 'g':g, 'co2':co2, 'P_surf':P_surf}
+
+    return params
 
 def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[float]:
     """
@@ -325,18 +329,17 @@ def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[flo
 
 
 ## Box Model
-def boxModelIter(params:dict, init:dict, A_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
+def boxModelIter(params:dict, inState:dict, A_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
     """
-    Iterates forward following the system of differential equations.
-
-    Params will have keys s0, A_ocn, A_lnd, g, co2, and P_surf. init will have keys T_atm (list), T_lnd, T_ocn, Q_atm, and Q_surf
+    Iterates forward following the system of differential equations/fluxes defining the box model, applying the radiative, moisture, and turbulent flux calculation methods defined above.
     """
-    P_atm = makeLayers(init['P_surf'])
-    Q_atm = layerQ(params['Q_surf'], P_atm)
+    ## Compute fluxes
+    P_atm = makeLayers(params['P_surf'])
+    Q_atm = layerQ(inState['Q_surf'], P_atm)
 
     if A_all is None:
-        T_emissions = [params['T_stellar'], init['T_lnd'], init['T_ocn']] + init['T_atm'].tolist()
-        A_all = absFromComposition(P_atm, init['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
+        T_emissions = [params['T_stellar'], inState['T_lnd'], inState['T_ocn']] + inState['T_atm'].tolist()
+        A_all = absFromComposition(P_atm, inState['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
 
     # Radiative fluxes originating from stellar or surface emissions
     sw_atmDown, sw_surfDown = columnRad_fromEnd(A_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
@@ -349,26 +352,26 @@ def boxModelIter(params:dict, init:dict, A_all:ArrayLike|None = None, timestep:f
     sw_atmUpLnd, _ = columnRad_fromEnd(A_all[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
     sw_atmUpOcn, _ = columnRad_fromEnd(A_all[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
-    lw_lndUp = stefanBoltzman(init['T_lnd'])
-    lw_ocnUp = stefanBoltzman(init['T_ocn'])
+    lw_lndUp = stefanBoltzman(inState['T_lnd'])
+    lw_ocnUp = stefanBoltzman(inState['T_ocn'])
 
     lw_atmUpLnd, _ = columnRad_fromEnd(A_all[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
     lw_atmUpOcn, _ = columnRad_fromEnd(A_all[2,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
     # Readiative fluxes originating from atmospheric emissions
-    lw_atmFromAtm = np.zeros(len(init['T_atm'])) #W m^-2 To be filled with net flux from intra-atmospheric longwave emissions
+    lw_atmFromAtm = np.zeros(len(inState['T_atm'])) #W m^-2 To be filled with net flux from intra-atmospheric longwave emissions
     lw_surfFromAtm = 0 #W m^-2 To be filled with net downward longwave flux from the atmosphere
-    for i, (A_i, T_i) in enumerate(zip(A_all[2:], init['T_atm'])):
+    for i, (A_i, T_i) in enumerate(zip(A_all[2:], inState['T_atm'])):
         lw_atmFromI, lw_surfFromI = columnRad_fromAtm(A_i, i, T_i)
         lw_atmFromAtm += lw_atmFromI
         lw_surfFromAtm += lw_surfFromI
 
     # Moisture and turbulent heat fluxes
-    rho_surf = idealGasLaw(init['P_surf'], T = params['T_atm'][0], Q = params['Q_surf']) #kg m^-3 Density of the surface layer, used as rho_ref for turbulent fluxes
-    Cp = moistHeatCapacity(params['Q_surf']) #J kg^-1 K^-1
-    evap_lnd = evaporation(params['T_lnd'], init['P_surf'], params['Q_surf'], _u_ref, rho_surf, Cp) #kg m^-2 s^-1 Evaporative moisture flux over land
-    evap_ocn = evaporation(params['T_ocn'], init['P_surf'], params['Q_surf'], _u_ref, rho_surf, Cp, lnd=False) #kg m^-2 s^-1 Evaporative moisture flux over ocean
-    precip = precipitation(params['T_atm'], params['Q_surf'], P_atm, params['g']) #kg m^-2 s^-1 Precipitation flux over land
+    rho_surf = idealGasLaw(params['P_surf'], T = inState['T_atm'][0], Q = inState['Q_surf']) #kg m^-3 Density of the surface layer, used as rho_ref for turbulent fluxes
+    Cp = moistHeatCapacity(inState['Q_surf']) #J kg^-1 K^-1
+    evap_lnd = evaporation(inState['T_lnd'], params['P_surf'], inState['Q_surf'], _u_ref, rho_surf, Cp) #kg m^-2 s^-1 Evaporative moisture flux over land
+    evap_ocn = evaporation(inState['T_ocn'], params['P_surf'], inState['Q_surf'], _u_ref, rho_surf, Cp, lnd=False) #kg m^-2 s^-1 Evaporative moisture flux over ocean
+    precip = precipitation(inState['T_atm'], inState['Q_surf'], P_atm, params['g']) #kg m^-2 s^-1 Precipitation flux over land
 
     moistureFlux_lnd = evap_lnd - precip #kg m^-2 s^-1 Net flux of moisture into the atmosphere over land
     moistureFlux_ocn = evap_ocn - precip #kg m^-2 s^-1 Net flux of moisture into the atmosphere over ocean
@@ -376,35 +379,101 @@ def boxModelIter(params:dict, init:dict, A_all:ArrayLike|None = None, timestep:f
     QL_lnd = evap_lnd * _L_v #W m^-2 Latent heat flux into the atmosphere over land. Precipitation all runs, off, so this is only evaporation-based. Will be tiny, but needed for closure
     QL_ocn = evap_ocn * _L_v #W m^-2 Latent heat flux into the atmosphere over ocean. Likely a significant flux since evaporation is supplied by infinite water
 
-    QH_lnd = sensibleHeat(params['T_lnd'], params['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over land
-    QH_ocn = sensibleHeat(params['T_ocn'], params['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over ocean
+    QH_lnd = sensibleHeat(inState['T_lnd'], inState['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over land
+    QH_ocn = sensibleHeat(inState['T_ocn'], inState['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over ocean
 
-    # Derive masses to multiply fluxes by
-    m_colLnd = init['P_surf'] * init['A_lnd'] / init['g'] #kg Mass of atmosphere over land
-    m_colOcn = init['P_surf'] * init['A_ocn'] / init['g'] #kg Mass of atmosphere over ocean
+    ## Apply fluxes to model state
+    outState = deepcopy(inState) # To be adjusted by fluxes
 
-    A_tot = init['A_lnd'] + init['A_ocn'] #m^2 Total planetary surface area
+    # Total area, mass used in scaling fluxes to full planet
+    A_tot = params['A_lnd'] + params['A_ocn'] #m^2 Total planetary surface area
 
     P_atmExtended = np.append(P_atm, 0)
-    m_atm = (P_atmExtended[:-1] - P_atmExtended[1:]) * A_tot / init['g'] #kg Mass of each atmospheric layer
+    m_atm = (P_atmExtended[:-1] - P_atmExtended[1:]) * A_tot / inState['g'] #kg Mass of each atmospheric layer
 
-    W = params['Q_surf'] * P_atm[0] / (init['g'] * (_lambda_p + 1)) #kg m^-2 Column integrated water vapour
+    # Surface fluxes
+    netHeat_lnd = sw_lndAbs + lw_surfFromAtm + QH_lnd + QL_lnd - lw_lndUp #W m^-2 Net heat flux into land
+    deltaT_lnd = netHeat_lnd * Cp_lnd * timestep #K Change in temperature at end of timestep due to net heat fluxes
 
-    mQ_colLnd = W * init['A_lnd'] #kg Total water vapour over land
-    mQ_colOcn = W * init['A_ocn'] #kg Total water vapour over ocean
+    netHeat_ocn = sw_ocnAbs + lw_surfFromAtm + QH_ocn + QL_ocn - lw_ocnUp #W m^-2 Net heat flux into land
+    deltaT_ocn = netHeat_ocn * Cp_ocn * timestep #K Change in temperature at end of timestep due to net heat fluxes
 
-    # Apply fluxes to model state
-    outState = deepcopy(init) # To be adjusted by fluxes
-    # TODO Apply net fluxes by box
+    sw_atmUp = (sw_atmUpLnd * params['A_lnd'] + sw_atmUpOcn * params['A_ocn']) / A_tot #W m^-2 Weighted average heat flux from upwelling (reflected) shortwave radiation
+    lw_atmUp = (lw_atmUpLnd * params['A_lnd'] + lw_atmUpOcn * params['A_ocn']) / A_tot #W m^-2 Weighted average heat flux from upwelling (terrestrially emitted) longwave radiation
+    netHeat_atm = sw_atmDown + sw_atmUp + lw_atmUp + lw_atmFromAtm #W m^-2 Net radiative heat flux into each layer of the atmopsheric column
 
+    QH_atm = -(QH_lnd * params['A_lnd'] + QH_ocn * params['A_ocn']) / A_tot #W m^-2 Weighted average sensible heat flux
+    QL_atm = -(QL_lnd * params['A_lnd'] + QL_ocn * params['A_ocn']) / A_tot #W m^-2 Weighted average latent heat flux
+    netHeat_atm[0] += QH_atm + QL_atm #W m^-2 Now, netHeat_atm includes all heat fluxes into each layer of the atmosphere
+
+    Cp_atm = moistHeatCapacity(Q_atm)
+    deltaT_atm = netHeat_atm * A_tot * timestep / (Cp_atm * m_atm) #K (Js^-1m^-2 m^2 s / Jkg^-1K^-1 kg) Change in temperature for each layer of the atmosphere due to net heat fluxes
+
+    deltaW = (moistureFlux_lnd * params['A_lnd'] + moistureFlux_ocn * params['A_ocn']) / A_tot #kg m^-2 s^-1 Net flux of moisture into the atmosphere
+    deltaQ_surf = deltaW * timestep * params['g'] * (_lambda_p + 1) / params['P_surf'] #kg kg^-1 (kgm^-2s^-1 s ms^-2 / kgm^-1s^-2) Change in surface specific humidity based on net flux (P - E). This step comes from solving for Q_surf in W = Q_surf * P_surf / (g * (lambda_p + 1))
+
+    # Apply fluxes
+    outState['T_lnd'] += deltaT_lnd
+    outState['T_ocn'] += deltaT_ocn
+    outState['T_atm'] += deltaT_atm
+    outState['Q_surf'] += deltaQ_surf
 
     return outState, A_all
 
-def boxModel(n:int, outDir:str):
+def writeParams(params:dict, outFile:str):
     """
-    Driver for the box model
+    Writes a basic text file with the value for each metaparameter in the params dict.
     """
+    with open(outFile, encoding='UTF-8') as f:
+        for key, val in params.items():
+            f.write(f'{key}: {val}')
 
-    # TODO Use monteCarloParams() to set up n cases
+def writeState(states, outDir, paramNum):
+    """
+    Writes files for each variable in the model state.
+    """
+    stateArr = np.zeros((len(states), 3 + len(states['T_atm'])), dtype=float)
 
-    # TODO Use boxModelIter() to iterate forward until equilibrium or some cap of timesteps
+    for i, state in enumerate(states):
+        stateArr[i, 0] = state['T_lnd']
+        stateArr[i, 1] = state['T_ocn']
+        stateArr[i, 2] = state['Q_surf']
+        stateArr[i, 3:] = state['T_atm']
+
+    stateFile = os.path.join(outDir, f'state{paramNum}.dat')
+    np.savetxt(stateFile, stateArr)
+
+def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float = 1):
+    """
+    Driver for the box model. Runs on n metaparameter sets, writing results to outDir. Currently computes absorption for every timestep, but boxModelIter() is setup so it wouldn't be hard for that to be done every m timesteps.
+    """
+    os.makedirs(outDir, exist_ok = True)
+
+    paramsets = monteCarloParams(n)
+
+    for i, paramset in enumerate(paramsets):
+        paramFile = os.path.join(outDir, f'params{i}.txt')
+        writeParams(paramset, paramFile)
+
+        state = [deepcopy(init)] * maxIters
+        needsMoreTime = True
+        iters = 0
+        while iters < maxIters and needsMoreTime:
+            iters += 1
+
+            try:
+                newState, _ = boxModelIter(paramset, state)
+            except ArithmeticError as e:
+                warn('Model diverged.', RuntimeWarning, source=e)
+                needsMoreTime = False
+            else:
+                # Exception not triggered, so prepare for next timestep
+                state[iters] = newState
+
+                dTlnd = state[iters]['T_lnd'] - state[iters-1]['T_lnd']
+                needsMoreTime = abs(dTlnd) > equilibriumThresh
+
+        if iters < maxIters: # Reached equilibrium before hitting maxIters
+            state = state[:iters+1] # Subset to filled data
+
+        writeState(state, outDir, i)

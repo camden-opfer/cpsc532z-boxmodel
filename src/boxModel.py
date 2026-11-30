@@ -325,9 +325,9 @@ def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[flo
 
 
 ## Box Model
-def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
+def boxModelIter(params:dict, init:dict, A_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
     """
-    Iterates forward following the system of differential equations, optionally saving the model state to the provided file path.
+    Iterates forward following the system of differential equations.
 
     Params will have keys s0, A_ocn, A_lnd, g, co2, and P_surf. init will have keys T_atm (list), T_lnd, T_ocn, Q_atm, and Q_surf
     """
@@ -383,14 +383,20 @@ def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLik
     m_colLnd = init['P_surf'] * init['A_lnd'] / init['g'] #kg Mass of atmosphere over land
     m_colOcn = init['P_surf'] * init['A_ocn'] / init['g'] #kg Mass of atmosphere over ocean
 
+    A_tot = init['A_lnd'] + init['A_ocn'] #m^2 Total planetary surface area
+
+    P_atmExtended = np.append(P_atm, 0)
+    m_atm = (P_atmExtended[:-1] - P_atmExtended[1:]) * A_tot / init['g'] #kg Mass of each atmospheric layer
+
     W = params['Q_surf'] * P_atm[0] / (init['g'] * (_lambda_p + 1)) #kg m^-2 Column integrated water vapour
 
     mQ_colLnd = W * init['A_lnd'] #kg Total water vapour over land
     mQ_colOcn = W * init['A_ocn'] #kg Total water vapour over ocean
 
-    # Find net fluxes by box
-
+    # Apply fluxes to model state
     outState = deepcopy(init) # To be adjusted by fluxes
+    # TODO Apply net fluxes by box
+
 
     return outState, A_all
 

@@ -4,8 +4,10 @@ This repository contains a group of Python scripts used to create climate box mo
 
 ## Box Model
 
-The box model uses the following equations...
-**TODO**
+![A cartoon depicting fluxes of heat and moisture used by the box model](etc/fluxCartoon.png "Box Model Fluxes")
+
+TODO Write out nice equations describing model
+
 
 ## PINN
 

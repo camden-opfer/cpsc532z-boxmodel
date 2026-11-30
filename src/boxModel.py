@@ -44,7 +44,7 @@ init_Tatm = 200
 init_Tsurf = 250
 init_Tocn = 250
 
-init_Qatm = 1E-3 #kg kg^-1 Specific humidity
+init_Qsurf = 1E-3 #kg kg^-1 Specific humidity
 
 ## Universal Constants
 c = 2.99E8 #m s^-1 Speed of light in a vacuum
@@ -52,12 +52,9 @@ k_b = 1.381E-23 #J K^-1 Boltzmann constant
 h = 6.626E-34 #J Hz^-1 Planck constant
 sigma = 5.6704E-8 #Wm^-2 K^-4 Stefan-Boltzman constant
 G = 6.674E-11 #m^3 kg^-1 s^-2 Newtonian constant of gravitation
-R_d = 287 #J kg^-1 K^-1 Dry air gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
+_R_d = 287 #J kg^-1 K^-1 Dry air gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
 _R_v = 461 #J kg^-1 K^-1 Water vapor gas constant
-_epsilon = R_d / _R_v #Dimensionless Used to convert between dry and wet pressures
-# M_d = 28.97 #g mol^-1 Molar mass of dry air # NOTE This assumes a pretty Earth-like atmospheric composition. Only used in precip calculations, so not *too* bad
-# M_v = 18.015 #g mol^-1 Molar mass of water
-# epsilon2 = M_d / M_v #Dimensionless Used to convert between wet and dry masses
+_epsilon = _R_d / _R_v #Dimensionless Used to convert between dry and wet pressures
 _L_v = 2.50 * 10**6 #J kg^-1
 paToAtm = 1/101325 #atm Pa^-1 Conversion factor
 alpha_lnd = 0.25 #Dimensionless Very, very rough estimate of albedo for bare silicate rock
@@ -68,7 +65,7 @@ _C_H = 1.5E-3 #Dimensionless Bulk transfer coefficient of heat. Arguably a bit h
 beta_ocn = 0.98 #Dimensionless The ratio C_E/C_H for ocean, close to 1 since the ocean is saturated
 beta_lnd = 0.001 #Dimensionless The ratio C_E/C_H for land, close to 0 since there's no vegetation/soil to trap moisture
 _lambda_p = 3 #Dimensionless Constant defining the power decay of specific humidity with pressure
-
+_u_ref = 5 #m s^-1 Wind speed at reference height for use in turbulent flux calculations
 
 ## Radiation
 def stefanBoltzman(T:float|ArrayLike[float]) -> float|ArrayLike[float]:
@@ -83,7 +80,7 @@ def layerProperties(P_bot:float|ArrayLike[float], P_top:float|ArrayLike[float], 
     """
     pBot_pa, pTop_pa = P_bot, P_top
     pMid = (pBot_pa + pTop_pa) / 2 #Pa
-    rhoMid = pMid / (R_d * T) #kg m^-3
+    rhoMid = pMid / (_R_d * T) #kg m^-3
     Ls = -rhoMid * g / (pTop_pa - pBot_pa) #m
     return Ls, pMid
 
@@ -182,7 +179,7 @@ def columnRad_fromAtm(A: ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[
         bot = []
         lw_toSurf = lw_eachDirection
 
-    mid = [2 * lw_eachDirection]
+    mid = [-2 * lw_eachDirection]
 
     if i < len(A):
         top, _ = columnRad_fromEnd(A[i:], lw_eachDirection)
@@ -215,6 +212,33 @@ def moistHeatCapacity(Q:float|ArrayLike, Cp_d:float = _Cp_d, Cp_v:float = _Cp_v)
     """
     return (1 - Q) * Cp_d + Q * Cp_v
 
+def moistGasConstant(Q:float|ArrayLike, R_d:float = _R_d, R_v:float = _R_v) -> float|ArrayLike:
+    """
+    Finds the moist heat capacity of air by applying the heat capacities of dry atmosphere and water proprtionately to their respective concentrations. Output matches units of the input Cp_d and Cp_v (usually J kg^-1 K^-1).
+    """
+    return (1 - Q) * R_d + Q * R_v
+
+def idealGasLaw(P:ArrayLike[float]|float|None = None, rho:ArrayLike[float]|float|None = None, T:ArrayLike[float]|float|None = None, Q:ArrayLike[float]|float|None = None, R_d:float = _R_d, R_v:float = _R_v) -> ArrayLike[float]|float:
+    """
+    Applies the ideal gas law, P = rho R_moist T, to find the missing variable.
+    """
+    if (P is None) + (rho is None) + (T is None) + (Q is None) != 1:
+        raise ValueError('Incorrect number of arguments provided to idealGasLaw(). Must have exactly one variable that is "None" to be solved for.')
+
+    if Q is None:
+        R = P / (rho * T)
+        return (R - R_d) / (R_v - R_d)
+
+    R = moistGasConstant(Q, R_d, R_v)
+
+    if P is None:
+        return rho * R * T
+
+    if rho is None:
+        return P / (R * T)
+
+    return P / (R * rho)
+
 def sensibleHeat(T_surf:float, T_ref:float, u_ref:float, rho:float, Cp:float, C_H:float = _C_H) -> float:
     """
     Crudely estimates sensible heat flux with bulk properties (temperature and wind) and transfer coefficient (C_H). Output units are W m^-2.
@@ -240,7 +264,7 @@ def precipitation(T_atm:ArrayLike, Q_surf:float, P_atm:ArrayLike, g:float, r_c:f
     Computes precipitation rate in kg m^-2s^-1. Uses the Betts-Miller parameterization, which is the ISCA precipitation scheme (https://execlim.github.io/Isca/modules/convection_simple_betts_miller.html, https://doi.org/10.1175/JAS3935.1)
     """
     # W = 1/g * np.trapezoid(Q_atm, P_atm) #kg m^-2
-    W = Q_surf * P_atm[0] / (g * (lambda_p + 1)) # With the simple, power-law distribution of water vapour, the integral can be solved analytically
+    W = Q_surf * P_atm[0] / (g * (lambda_p + 1)) #kg m^-2 With the simple, power-law distribution of water vapour, the integral can be solved analytically
 
     Q_star = satVapourPressure(T_atm, P_atm) #kg kg^-1
     q_star = Q_star / (1 + Q_star) #kg kg^-1
@@ -278,7 +302,7 @@ def monteCarloParams(n:int = 1) -> dict[str, float]|ArrayLike[float]:
     fracOcn = linearSample(range_fracOcn)
     A_ocn, A_lnd = A * fracOcn, A * (1 - fracOcn)
     co2 = logSample(range_co2)
-    pSurf = linearSample(range_pSurf)
+    P_surf = linearSample(range_pSurf)
 
     g = surfGravity(M, r)
 
@@ -286,31 +310,33 @@ def monteCarloParams(n:int = 1) -> dict[str, float]|ArrayLike[float]:
         def hstackPrep(arrIn):
             return np.transpose(np.atleast_2d(arrIn))
 
-        bigOutArr = np.hstack((hstackPrep(s0), hstackPrep(A_ocn), hstackPrep(A_lnd), hstackPrep(g), hstackPrep(co2), hstackPrep(pSurf)))
+        bigOutArr = np.hstack((hstackPrep(s0), hstackPrep(A_ocn), hstackPrep(A_lnd), hstackPrep(g), hstackPrep(co2), hstackPrep(P_surf)))
         return bigOutArr
 
-    return {'s0':s0, 'A_ocn':A_ocn, 'A_lnd':A_lnd, 'g':g, 'co2':co2, 'pSurf':pSurf}
+    return {'s0':s0, 'A_ocn':A_ocn, 'A_lnd':A_lnd, 'g':g, 'co2':co2, 'P_surf':P_surf}
 
-def makeLayers(pSurf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[float]:
+def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[float]:
     """
     Makes nLayers layers spaced in pressure by a factor of pFactor, which must be in the range (0,1). Returns the thickness and mean pressure of each layer.
     """
-    ps = pSurf * np.logspace(0, nLayers, nLayers+1, base=pFactor) #atm Pressure at layer bounds. Sequence is [pSurf, 0.75 * pSurf, 0.75**2 * pSurf, ...]. Goes for nLayers+1 elements
+    ps = P_surf * np.logspace(0, nLayers, nLayers+1, base=pFactor) #atm Pressure at layer bounds. Sequence is [P_surf, 0.75 * P_surf, 0.75**2 * P_surf, ...]. Goes for nLayers+1 elements
 
     return ps
 
 
 ## Box Model
-def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLike|None = None) -> tuple[dict,ArrayLike]:
+def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
     """
     Iterates forward following the system of differential equations, optionally saving the model state to the provided file path.
 
-    Params will have keys s0, A_ocn, A_lnd, g, co2, and pSurf. init will have keys T_atm (list), T_lnd, T_ocn, Q_atm, and Q_surf
+    Params will have keys s0, A_ocn, A_lnd, g, co2, and P_surf. init will have keys T_atm (list), T_lnd, T_ocn, Q_atm, and Q_surf
     """
+    P_atm = makeLayers(init['P_surf'])
+    Q_atm = layerQ(params['Q_surf'], P_atm)
+
     if A_all is None:
         T_emissions = [params['T_stellar'], init['T_lnd'], init['T_ocn']] + init['T_atm'].tolist()
-        Q_atm = layerQ(init['Q_atm'], makeLayers(init['pSurf'])) # TODO Fix this terrible way of using default parameters with no way to change them
-        A_all = absFromComposition(params['pSurf'], init['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
+        A_all = absFromComposition(P_atm, init['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
 
     # Radiative fluxes originating from stellar or surface emissions
     sw_atmDown, sw_surfDown = columnRad_fromEnd(A_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
@@ -330,17 +356,39 @@ def boxModelIter(params:dict, init:dict, outFile:str|None = None, A_all:ArrayLik
     lw_atmUpOcn, _ = columnRad_fromEnd(A_all[2,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
     # Readiative fluxes originating from atmospheric emissions
-    lw_atmFromAtm = np.zeros(len(init['T_atm']))
-    lw_surfFromAtm = 0
+    lw_atmFromAtm = np.zeros(len(init['T_atm'])) #W m^-2 To be filled with net flux from intra-atmospheric longwave emissions
+    lw_surfFromAtm = 0 #W m^-2 To be filled with net downward longwave flux from the atmosphere
     for i, (A_i, T_i) in enumerate(zip(A_all[2:], init['T_atm'])):
         lw_atmFromI, lw_surfFromI = columnRad_fromAtm(A_i, i, T_i)
         lw_atmFromAtm += lw_atmFromI
         lw_surfFromAtm += lw_surfFromI
 
-    # TODO Compute moisture, turbulent fluxes
+    # Moisture and turbulent heat fluxes
+    rho_surf = idealGasLaw(init['P_surf'], T = params['T_atm'][0], Q = params['Q_surf']) #kg m^-3 Density of the surface layer, used as rho_ref for turbulent fluxes
+    Cp = moistHeatCapacity(params['Q_surf']) #J kg^-1 K^-1
+    evap_lnd = evaporation(params['T_lnd'], init['P_surf'], params['Q_surf'], _u_ref, rho_surf, Cp) #kg m^-2 s^-1 Evaporative moisture flux over land
+    evap_ocn = evaporation(params['T_ocn'], init['P_surf'], params['Q_surf'], _u_ref, rho_surf, Cp, lnd=False) #kg m^-2 s^-1 Evaporative moisture flux over ocean
+    precip = precipitation(params['T_atm'], params['Q_surf'], P_atm, params['g']) #kg m^-2 s^-1 Precipitation flux over land
 
-    # TODO Net energy fluxes (radiative + latent heat)
+    moistureFlux_lnd = evap_lnd - precip #kg m^-2 s^-1 Net flux of moisture into the atmosphere over land
+    moistureFlux_ocn = evap_ocn - precip #kg m^-2 s^-1 Net flux of moisture into the atmosphere over ocean
 
+    QL_lnd = evap_lnd * _L_v #W m^-2 Latent heat flux into the atmosphere over land. Precipitation all runs, off, so this is only evaporation-based. Will be tiny, but needed for closure
+    QL_ocn = evap_ocn * _L_v #W m^-2 Latent heat flux into the atmosphere over ocean. Likely a significant flux since evaporation is supplied by infinite water
+
+    QH_lnd = sensibleHeat(params['T_lnd'], params['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over land
+    QH_ocn = sensibleHeat(params['T_ocn'], params['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over ocean
+
+    # Derive masses to multiply fluxes by
+    m_colLnd = init['P_surf'] * init['A_lnd'] / init['g'] #kg Mass of atmosphere over land
+    m_colOcn = init['P_surf'] * init['A_ocn'] / init['g'] #kg Mass of atmosphere over ocean
+
+    W = params['Q_surf'] * P_atm[0] / (init['g'] * (_lambda_p + 1)) #kg m^-2 Column integrated water vapour
+
+    mQ_colLnd = W * init['A_lnd'] #kg Total water vapour over land
+    mQ_colOcn = W * init['A_ocn'] #kg Total water vapour over ocean
+
+    # Find net fluxes by box
 
     outState = deepcopy(init) # To be adjusted by fluxes
 

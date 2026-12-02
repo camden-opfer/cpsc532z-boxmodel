@@ -8,17 +8,24 @@ Assumptions I wish weren't made:
 - Ideal gas constant of dry air, which essentially assumes N2 is dominant
 """
 
-# TODO Differentiate between area and absorbtivity
-
 import os
 from copy import deepcopy
 import functools
 from warnings import warn
+from time import time
 import numpy as np
-rand = np.random.rand
 from numpy.typing import ArrayLike
 import hapi
+from utils import log, createLogger
 
+## Logging Setup
+try:
+    logDir = os.path.dirname(__file__)
+except NameError:
+    logDir = '..'
+logFile = os.path.join(logDir, f'log_{int(time())}.txt')
+
+createLogger(logFile)
 
 ## Model Parameters
 # Earth-like parameters
@@ -141,13 +148,13 @@ def netAbs(T_emissions:float, T_atm:float, P_atm:float, L:float, co2:float, Q:fl
     _, abs_h2o = hapi.absorptionSpectrum(nu, absCoeff_h2o, Environment={'l':L})
     _, abs_co2 = hapi.absorptionSpectrum(nu, absCoeff_co2, Environment={'l':L})
 
-    A = np.zeros((len(T_emissions)), dtype=float)
+    Abs = np.zeros((len(T_emissions)), dtype=float)
     for i, T_emission in enumerate(T_emissions):
         B_incoming = plancksLaw(T_emission, 1/nu) #W m^-3 sr^-1 Spectral radiance
 
-        A[i] = np.sum(B_incoming * (abs_h2o + abs_co2)) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0,1]
+        Abs[i] = np.sum(B_incoming * (abs_h2o + abs_co2)) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0,1]
 
-    return A
+    return Abs
 
 def absFromComposition(P_layers:ArrayLike[float], T_layers:ArrayLike[float], T_emissions:ArrayLike[float], co2:float, Q_layers:float, g:float):
     """
@@ -155,17 +162,17 @@ def absFromComposition(P_layers:ArrayLike[float], T_layers:ArrayLike[float], T_e
     """
     Ls, pMids = layerProperties(P_layers[:-1], P_layers[1:], T_layers, g)
 
-    absorption = np.zeros((len(T_emissions), len(T_layers))) # Rows are long- and shortwave radiation respectively. Columns are layer.
+    Abs = np.zeros((len(T_emissions), len(T_layers))) # Rows are long- and shortwave radiation respectively. Columns are layer.
     for i, (T_layer, P_layer, L, Q_layer) in enumerate(zip(T_layers, pMids, Ls, Q_layers)):
-        absorption[:,i] = netAbs(T_emissions, T_layer, P_layer, L, co2, Q_layer) #Dimensionless Normalized absorption amount, will fall in range [0,1]
+        Abs[:,i] = netAbs(T_emissions, T_layer, P_layer, L, co2, Q_layer) #Dimensionless Normalized absorption amount, will fall in range [0,1]
 
-    return absorption
+    return Abs
 
-def columnRad_fromEnd(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
+def columnRad_fromEnd(Abs:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
     """
     Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
     """
-    cumPenetrateDown = np.cumprod(1-A) #Dimensionless Fraction of F that penetrates to layer n
+    cumPenetrateDown = np.cumprod(1-Abs) #Dimensionless Fraction of F that penetrates to layer n
 
     flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
     flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
@@ -173,14 +180,14 @@ def columnRad_fromEnd(A:ArrayLike[float], F:float) -> tuple[ArrayLike[float],flo
 
     return flux_byLayer, flux_cumPenetrateDown[-1]
 
-def columnRad_fromAtm(A: ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[float],float]:
+def columnRad_fromAtm(Abs:ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[float],float]:
     """
     Computes the net latent heat flux at each level of the atmosphere caused by the ith layer, which has temperature T_i. Also returns the radiation emitted by layer i that is incident on the surface. Since the surface is assumed to be a perfect emitter of longwave(-ish) radiation, Kirchoff's Law says it will also fully absorb this flux, simplifying things considerably.
     """
     lw_eachDirection = stefanBoltzman(T_i)
 
     if i > 0:
-        bot, lw_toSurf = columnRad_fromEnd(A[:i], lw_eachDirection)
+        bot, lw_toSurf = columnRad_fromEnd(Abs[:i], lw_eachDirection)
         bot = bot.tolist()
     else:
         bot = []
@@ -188,8 +195,8 @@ def columnRad_fromAtm(A: ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[
 
     mid = [-2 * lw_eachDirection]
 
-    if i+1 < len(A):
-        top, _ = columnRad_fromEnd(A[i+1:], lw_eachDirection)
+    if i+1 < len(Abs):
+        top, _ = columnRad_fromEnd(Abs[i+1:], lw_eachDirection)
         top = top.tolist()
     else:
         top = []
@@ -294,14 +301,16 @@ def monteCarloParams(n:int = 1) -> dict[str, float]|list[dict[str, float]]:
     """
     Makes n random sets of parameters describing planets, with each variable constrained by the range set above. Some are randomly sampled following a uniform distribution, while others are distributed from a logarithmic distribution to add more meaningful variety.
     """
+    rng = np.random.default_rng()
+
     def linearSample(range_var):
         diff_var = range_var[1] - range_var[0]
-        return rand(n) * diff_var + range_var[0]
+        return rng.random(n) * diff_var + range_var[0]
 
     def logSample(range_var):
         logMin_var = np.log(range_var[0])
         logDiff_var = np.log(range_var[1]) - logMin_var
-        return np.exp(rand(n) * logDiff_var + logMin_var)
+        return np.exp(rng.random(n) * logDiff_var + logMin_var)
 
     s0s = logSample(range_s0)
     sTs = linearSample(range_sT)
@@ -311,8 +320,8 @@ def monteCarloParams(n:int = 1) -> dict[str, float]|list[dict[str, float]]:
     co2s = logSample(range_co2)
     P_surfs = linearSample(range_pSurf)
 
-    As = np.pi * rs**2
-    A_ocns, A_lnds = As * fracOcns, As * (1 - fracOcns)
+    A_surf = np.pi * rs**2
+    A_ocns, A_lnds = A_surf * fracOcns, A_surf * (1 - fracOcns)
     gs = surfGravity(Ms, rs)
 
     params = [{'s0':s0s[0], 'T_stellar':sTs[0], 'A_ocn':A_ocns[0], 'A_lnd':A_lnds[0], 'g':gs[0], 'co2':co2s[0], 'P_surf':P_surfs[0]}] * n # Allocate memory for list with n param dicts
@@ -335,7 +344,7 @@ def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[flo
 
 
 ## Box Model
-def boxModelIter(params:dict, inState:dict, A_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
+def boxModelIter(params:dict, inState:dict, Abs_all:ArrayLike|None = None, timestep:float = 43200) -> tuple[dict,ArrayLike]:
     """
     Iterates forward following the system of differential equations/fluxes defining the box model, applying the radiative, moisture, and turbulent flux calculation methods defined above.
     """
@@ -343,32 +352,32 @@ def boxModelIter(params:dict, inState:dict, A_all:ArrayLike|None = None, timeste
     P_atm = makeLayers(params['P_surf'])
     Q_atm = layerQ(inState['Q_surf'], P_atm)
 
-    if A_all is None:
+    if Abs_all is None:
         T_emissions = [params['T_stellar'], inState['T_lnd'], inState['T_ocn']] + inState['T_atm'].tolist()
-        A_all = absFromComposition(P_atm, inState['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing A_SW and A_LW, and columns representing atmosphere slabs
+        Abs_all = absFromComposition(P_atm, inState['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing Abs_SW and Abs_LW, and columns representing atmosphere slabs
 
     # Radiative fluxes originating from stellar or surface emissions
-    sw_atmDown, sw_surfDown = columnRad_fromEnd(A_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
+    sw_atmDown, sw_surfDown = columnRad_fromEnd(Abs_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
 
-    sw_lndAbs = (1 - alpha_lnd) * sw_surfDown #W m^-2
-    sw_ocnAbs = (1 - alpha_ocn) * sw_surfDown #W m^-2
-    sw_lndUp = sw_surfDown - sw_lndAbs #W m^-2
-    sw_ocnUp = sw_surfDown - sw_ocnAbs #W m^-2
+    sw_lndIn = (1 - alpha_lnd) * sw_surfDown #W m^-2
+    sw_ocnIn = (1 - alpha_ocn) * sw_surfDown #W m^-2
+    sw_lndUp = sw_surfDown - sw_lndIn #W m^-2
+    sw_ocnUp = sw_surfDown - sw_ocnIn #W m^-2
 
-    sw_atmUpLnd, _ = columnRad_fromEnd(A_all[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
-    sw_atmUpOcn, _ = columnRad_fromEnd(A_all[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpLnd, _ = columnRad_fromEnd(Abs_all[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpOcn, _ = columnRad_fromEnd(Abs_all[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
     lw_lndUp = stefanBoltzman(inState['T_lnd'])
     lw_ocnUp = stefanBoltzman(inState['T_ocn'])
 
-    lw_atmUpLnd, _ = columnRad_fromEnd(A_all[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
-    lw_atmUpOcn, _ = columnRad_fromEnd(A_all[2,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    lw_atmUpLnd, _ = columnRad_fromEnd(Abs_all[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    lw_atmUpOcn, _ = columnRad_fromEnd(Abs_all[2,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
 
     # Readiative fluxes originating from atmospheric emissions
     lw_atmFromAtm = np.zeros(len(inState['T_atm'])) #W m^-2 To be filled with net flux from intra-atmospheric longwave emissions
     lw_surfFromAtm = 0 #W m^-2 To be filled with net downward longwave flux from the atmosphere
-    for i, (A_i, T_i) in enumerate(zip(A_all[2:], inState['T_atm'])):
-        lw_atmFromI, lw_surfFromI = columnRad_fromAtm(A_i, i, T_i)
+    for i, (Abs_i, T_i) in enumerate(zip(Abs_all[2:], inState['T_atm'])):
+        lw_atmFromI, lw_surfFromI = columnRad_fromAtm(Abs_i, i, T_i)
         lw_atmFromAtm += lw_atmFromI
         lw_surfFromAtm += lw_surfFromI
 
@@ -397,10 +406,10 @@ def boxModelIter(params:dict, inState:dict, A_all:ArrayLike|None = None, timeste
     m_atm = (P_atm[:-1] - P_atm[1:]) * A_tot / params['g'] #kg Mass of each atmospheric layer
 
     # Surface fluxes
-    netHeat_lnd = sw_lndAbs + lw_surfFromAtm + QH_lnd + QL_lnd - lw_lndUp #W m^-2 Net heat flux into land
+    netHeat_lnd = sw_lndIn + lw_surfFromAtm + QH_lnd + QL_lnd - lw_lndUp #W m^-2 Net heat flux into land
     deltaT_lnd = netHeat_lnd * Cp_lnd * timestep #K Change in temperature at end of timestep due to net heat fluxes
 
-    netHeat_ocn = sw_ocnAbs + lw_surfFromAtm + QH_ocn + QL_ocn - lw_ocnUp #W m^-2 Net heat flux into land
+    netHeat_ocn = sw_ocnIn + lw_surfFromAtm + QH_ocn + QL_ocn - lw_ocnUp #W m^-2 Net heat flux into land
     deltaT_ocn = netHeat_ocn * Cp_ocn * timestep #K Change in temperature at end of timestep due to net heat fluxes
 
     sw_atmUp = (sw_atmUpLnd * params['A_lnd'] + sw_atmUpOcn * params['A_ocn']) / A_tot #W m^-2 Weighted average heat flux from upwelling (reflected) shortwave radiation
@@ -422,17 +431,18 @@ def boxModelIter(params:dict, inState:dict, A_all:ArrayLike|None = None, timeste
     outState['T_atm'] += deltaT_atm
     outState['Q_surf'] += deltaQ_surf
 
-    return outState, A_all
+    return outState, Abs_all
 
-def writeParams(params:dict, outFile:str):
+def writeParams(params:dict, outDir:str, paramNum:int):
     """
     Writes a basic text file with the value for each metaparameter in the params dict.
     """
+    outFile = os.path.join(outDir, f'params{paramNum}.txt')
     with open(outFile, 'w', encoding='UTF-8') as f:
         for key, val in params.items():
             f.write(f'{key}: {val}')
 
-def writeState(states, outDir, paramNum):
+def writeState(states:list[dict], outDir:str, paramNum:int):
     """
     Writes files for each variable in the model state.
     """
@@ -444,7 +454,7 @@ def writeState(states, outDir, paramNum):
         stateArr[i, 2] = state['Q_surf']
         stateArr[i, 3:] = state['T_atm']
 
-    stateFile = os.path.join(outDir, f'state{paramNum}.dat')
+    stateFile = os.path.join(outDir, f'state{paramNum}_{len(states)}.dat')
     np.savetxt(stateFile, stateArr)
 
 def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float = 1, freqA:int = 10):
@@ -456,34 +466,35 @@ def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float 
     paramsets = monteCarloParams(n)
 
     for i, paramset in enumerate(paramsets):
-        paramFile = os.path.join(outDir, f'params{i}.txt')
-        writeParams(paramset, paramFile)
+        writeParams(paramset, outDir, i)
 
         state = [deepcopy(init)] * (maxIters + 1)
         needsMoreTime = True
-        iters = 0
-        A = None
-        while iters < maxIters and needsMoreTime:
-            print(f'Working on iteration {iters}...')
+        j = 0
+        Abs = None
+
+        while j < maxIters and needsMoreTime:
+            log(f'Working on iteration {j}...')
             try:
-                newState, A = boxModelIter(paramset, state[iters], A)
+                newState, Abs = boxModelIter(paramset, state[j], Abs)
             except ArithmeticError as e:
                 warn('Model diverged.', RuntimeWarning, source=e)
                 needsMoreTime = False
             else:
                 # Exception not triggered, so prepare for next timestep
-                state[iters+1] = newState
+                state[j+1] = newState
 
-                dTlnd = state[iters+1]['T_lnd'] - state[iters]['T_lnd']
+                dTlnd = state[j+1]['T_lnd'] - state[j]['T_lnd']
+                log(f'dTlnd({j}) = {dTlnd}')
                 needsMoreTime = abs(dTlnd) > equilibriumThresh
 
-                if iters % freqA == 0:
-                    A = None
+                if j % freqA == 0:
+                    Abs = None
 
-                iters += 1
+                j += 1
 
-        if iters < maxIters: # Reached equilibrium before hitting maxIters
-            state = state[:iters] # Subset to filled data
+        if j < maxIters: # Reached equilibrium before hitting maxIters
+            state = state[:j] # Subset to filled data
 
         writeState(state, outDir, i)
 

@@ -1,11 +1,11 @@
 # December 1 TODO
 ### Code TODOs
-For now
-- Logging so it can run on a server and still be useful
-- Function to read in timeseries and its parameters
-- Function to randomly choose timeseries, timestep pairs to train on
+December 1
+- ~~Logging so it can run on a server and still be useful~~
+- ~~Function to read in timeseries and its parameters~~
+- ~~Function to randomly choose timeseries, timestep pairs to train on~~
 
-For later
+December 2
 - Write out big array to train on? At least record subsets used
 - Function to train NN from above timestep pairs. Save out NN params
 - Function to evaluate NN. Read in withheld timestep pairs using the record of what subset *was* used in training

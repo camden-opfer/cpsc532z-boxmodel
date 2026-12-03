@@ -30,13 +30,31 @@ createLogger(logFile)
 
 ## Model Parameters
 # Earth-like parameters
-earth_s0 = 1361/4 #W m^-2
-earth_sT = 5777 #K Temperature of the Sun
+earth_s0 = 1361.0/4 #W m^-2 TOA insolation from https://nssdc.gsfc.nasa.gov/planetary/factsheet/earthfact.html
+earth_sT = 5777. #K Temperature of the Sun
 earth_r = 6.371E6 #m Authalic radius of Earth (gives the right surface area), taken from https://link.springer.com/content/pdf/10.1007/s001900050278.pdf
-earth_M = 5.972E24 #kg Mass of Earth, taken from https://nssdc.gsfc.nasa.gov/planetary/factsheet/earthfact.html
+earth_M = 5.972E24 #kg Planetary mass from https://nssdc.gsfc.nasa.gov/planetary/factsheet/earthfact.html
 earth_fracOcn = 0.708 #Dimenstionless Fraction of Earth covered in ocean
 earth_co2 = 3.9E-4 #kgkg^-1 Atmospheric CO2 concentration (ish)
 earth_P_surf = 101325 #Pa Mean sea level pressure
+
+# Venus parameters
+venus_s0 = 2601.3/4 #W m^-2 TOA insolation from https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html
+venus_sT = 5777. #K Temperature of the Sun
+venus_r = 6.051E6 #m Authalic radius of Venus (gives the right surface area)
+venus_M = 4.8673E24 #kg Planetary mass from https://nssdc.gsfc.nasa.gov/planetary/factsheet/venusfact.html
+venus_fracOcn = 0 #Dimenstionless Fraction of Venus covered in ocean
+venus_co2 = 0.9974 #kgkg^-1 Atmospheric CO2 concentration from https://doi.org/10.1088%2F0034-4885%2F66%2F10%2FR04 converted from mol% to kg kg^-1 by molar mass of CO2, using the rest of the atmosphere being Nitrogen
+venus_P_surf = 9.3e6 #Pa Mean sea level pressure, given as 96 bar in https://doi.org/10.1088%2F0034-4885%2F66%2F10%2FR04
+
+# Mars parameters
+mars_s0 = 2601.3/4 #W m^-2
+mars_sT = 5777. #K Temperature of the Sun
+mars_r = 3.389E6 #m Authalic radius of Mars (gives the right surface area)
+mars_M = 6.4169E23 #kg Mass of Mars, taken from https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html
+mars_fracOcn = 0.3 #Dimenstionless For fun, have a bit of ocean (melted ice caps or something)
+mars_co2 = 0.959 #kgkg^-1 Atmospheric CO2 concentration from https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html converted from mol% to kg kg^-1 by molar mass of CO2, using the rest of the major components to determine overall molar volume
+mars_P_surf = 636 #Pa Mean sea level pressure, given 6.36mb by https://nssdc.gsfc.nasa.gov/planetary/factsheet/marsfact.html
 
 # Parameter ranges
 range_s0 = (1E2, 1E4) #W m^-2
@@ -51,7 +69,7 @@ range_pSurf = (7E4, 1.3E5) #Pa Surface pressure
 init_Tatm = np.array([285., 230., 200., 180.])
 init_Tlnd = 285.
 init_Tocn = 285.
-init_Qsurf = 1.E-3 #kg kg^-1 Surface specific humidity
+init_Qsurf = 8.E-3 #kg kg^-1 Surface specific humidity
 init = {'T_lnd':init_Tlnd, 'T_ocn':init_Tocn, 'T_atm':init_Tatm, 'Q_surf':init_Qsurf}
 
 ## Universal Constants
@@ -63,7 +81,7 @@ G = 6.674E-11 #m^3 kg^-1 s^-2 Newtonian constant of gravitation
 _R_d = 287 #J kg^-1 K^-1 Dry air gas constant for dry air NOTE This assumes a vaguely Earth-like atmosphere
 _R_v = 461 #J kg^-1 K^-1 Water vapor gas constant
 _epsilon = _R_d / _R_v #Dimensionless Used to convert between dry and wet pressures
-_L_v = 2.50 * 10**6 #J kg^-1
+_L_v = 2.50E6 #J kg^-1
 paToAtm = 1/101325 #atm Pa^-1 Conversion factor
 alpha_lnd = 0.25 #Dimensionless Very, very rough estimate of albedo for bare silicate rock
 alpha_ocn = 0.06 #Dimensionless Open ocean albedo
@@ -76,6 +94,8 @@ beta_ocn = 0.98 #Dimensionless The ratio C_E/C_H for ocean, close to 1 since the
 beta_lnd = 0.001 #Dimensionless The ratio C_E/C_H for land, close to 0 since there's no vegetation/soil to trap moisture
 _lambda_p = 3 #Dimensionless Constant defining the power decay of specific humidity with pressure
 _u_ref = 5 #m s^-1 Wind speed at reference height for use in turbulent flux calculations
+
+moistFluxCoeff = 1E-3 # Slows down moisture fluxes to keep the model stable
 
 ## Radiation
 def stefanBoltzman(T:float|ArrayLike) -> float|ArrayLike:
@@ -175,26 +195,32 @@ def absFromComposition(P_layers:ArrayLike, T_layers:ArrayLike, T_emissions:Array
 
     return Abs
 
-def columnRad_fromEnd(Abs:ArrayLike, F:float) -> tuple[ArrayLike,float]:
+def columnRad_fromEnd(Abs:ArrayLike, F:float, downwelling:bool = False) -> tuple[ArrayLike,float]:
     """
     Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
     """
+    if downwelling:
+        Abs = Abs[::-1]
+
     cumPenetrateDown = np.cumprod(1-Abs) #Dimensionless Fraction of F that penetrates to layer n
 
     flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
     flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
     flux_byLayer = flux_cumDown[:-1] - flux_cumDown[1:] #W m^-2 Flux absorbed by each layer
 
-    return flux_byLayer, flux_cumPenetrateDown[-1] # TODO Log full in/out fluxes to confirm this equation is making sense
+    if downwelling:
+        flux_byLayer = flux_byLayer[::-1]
+
+    return flux_byLayer, flux_cumPenetrateDown[-1]
 
 def columnRad_fromAtm(Abs:ArrayLike, i:int, T_i:float) -> tuple[ArrayLike,float]:
     """
     Computes the net latent heat flux at each level of the atmosphere caused by the ith layer, which has temperature T_i. Also returns the radiation emitted by layer i that is incident on the surface. Since the surface is assumed to be a perfect emitter of longwave(-ish) radiation, Kirchoff's Law says it will also fully absorb this flux, simplifying things considerably.
     """
-    lw_eachDirection = stefanBoltzman(T_i) # TODO Apply Kirchoff's law here too, by having the atmosphere be a greybody
+    lw_eachDirection = stefanBoltzman(T_i) * Abs[i] # Apply Kirchoff's law here so that emissivity != 1
 
     if i > 0:
-        bot, lw_toSurf = columnRad_fromEnd(Abs[:i], lw_eachDirection)
+        bot, lw_toSurf = columnRad_fromEnd(Abs[:i], lw_eachDirection, downwelling=True)
         bot = bot.tolist()
     else:
         bot = []
@@ -215,7 +241,7 @@ def columnRad_fromAtm(Abs:ArrayLike, i:int, T_i:float) -> tuple[ArrayLike,float]
 ## Turbulence & Moisture
 # Turbulent fluxes are largely taken from https://doi.org/10.1175/1520-0469(1992)049%3C2183:SOTBTC%3E2.0.CO;2
 # Does not assume life actually exists, so evaporation over land is very tiny with the idea that runoff is near-instant. This leads to a big P-E discrepancy between ocean and land, and a resultant difference of latent heat flux.
-def clausiusClapeyron(T:float|ArrayLike, L:float = _L_v, R_v:float = _R_v, e_0:float = 6.113, T_0:float = 273.15) -> float|ArrayLike:
+def clausiusClapeyron(T:float|ArrayLike, L:float = _L_v, R_v:float = _R_v, e_0:float = 611.3, T_0:float = 273.15) -> float|ArrayLike:
     """
     Computes the Clausius Claperyon equation e = e_0 * exp(L/R_V * (1/T_0 - 1/T)) to find (saturation) vapour pressure based on (dew point) temperature in Kelven (T) and physical constants L, T_0, and R_v. Output units are Pa.
     """
@@ -279,13 +305,9 @@ def evaporation(T_surf:float, P_surf:float, Q_surf:float, u_ref:float, rho:float
 
     q_sat = satVapourPressure(T_surf, P_surf) #kg kg^-1
 
-    # TODO Figure out why evaporation is negative. From current test, q_sat = 8.58e-05, Q_surf = 1e-3, and Evap coeff is 9 (E-3 for land)
-    log(f'dQ = q_sat ({q_sat:.2e}) - Q_surf ({Q_surf:.2e})')
-    log(f'Evap coeff = {Cp * rho * C_E * u_ref:.2e}')
-
     E = Cp * rho * C_E * u_ref * (q_sat - Q_surf)
 
-    return max(0, E)
+    return max(0, E) * moistFluxCoeff
 
 def precipitation(T_atm:ArrayLike, Q_surf:float, P_atm:ArrayLike, g:float, r_c:float=0.7, tau_c:float = 43200, lambda_p:float = _lambda_p) -> float:
     """
@@ -301,7 +323,7 @@ def precipitation(T_atm:ArrayLike, Q_surf:float, P_atm:ArrayLike, g:float, r_c:f
 
     P = (W - r_c * W_star) / tau_c #kg m^-2 s^-1
 
-    return max(0, P)
+    return max(0, P) * moistFluxCoeff
 
 ## Case setup
 def surfGravity(M:float|ArrayLike, r:float|ArrayLike) -> float|ArrayLike:
@@ -370,27 +392,35 @@ def boxModelIter(params:dict, inState:dict, Abs_all:ArrayLike|None = None, times
         Abs_all = absFromComposition(P_atm, inState['T_atm'], T_emissions, params['co2'], Q_atm, params['g']) # Array with 2 rows representing Abs_SW and Abs_LW, and columns representing atmosphere slabs
 
     # Radiative fluxes originating from stellar or surface emissions
-    sw_atmDown, sw_surfDown = columnRad_fromEnd(Abs_all[0], params['s0']) #W m^-2, W m^-2 Absorbed by layer, incident on surface
+    sw_atmDown, sw_surfDown = columnRad_fromEnd(Abs_all[0], params['s0'], downwelling=True) #W m^-2, W m^-2 Absorbed by layer, incident on surface
+    # log(f'sw_atmDown, sw_surfDown = {sw_atmDown}, {sw_surfDown:.2e}')
 
     sw_lndIn = (1 - alpha_lnd) * sw_surfDown #W m^-2
     sw_ocnIn = (1 - alpha_ocn) * sw_surfDown #W m^-2
     sw_lndUp = sw_surfDown - sw_lndIn #W m^-2
     sw_ocnUp = sw_surfDown - sw_ocnIn #W m^-2
 
-    sw_atmUpLnd, _ = columnRad_fromEnd(Abs_all[0,::-1], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
-    sw_atmUpOcn, _ = columnRad_fromEnd(Abs_all[0,::-1], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpLnd, _ = columnRad_fromEnd(Abs_all[0], sw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    sw_atmUpOcn, _ = columnRad_fromEnd(Abs_all[0], sw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+
+    # log(f'sw_atmUpLnd = {sw_atmUpLnd}')
+    # log(f'sw_atmUpOcn = {sw_atmUpOcn}')
 
     lw_lndUp = stefanBoltzman(inState['T_lnd'])
     lw_ocnUp = stefanBoltzman(inState['T_ocn'])
 
-    lw_atmUpLnd, _ = columnRad_fromEnd(Abs_all[1,::-1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
-    lw_atmUpOcn, _ = columnRad_fromEnd(Abs_all[2,::-1], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    lw_atmUpLnd, _ = columnRad_fromEnd(Abs_all[1], lw_lndUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+    lw_atmUpOcn, _ = columnRad_fromEnd(Abs_all[2], lw_ocnUp) #W m^-2, W m^-2 Absorbed by layer, outgoing at TOA (not needed)
+
+    # log(f'lw_atmUpLnd = {lw_atmUpLnd}')
+    # log(f'lw_atmUpOcn = {lw_atmUpOcn}')
 
     # Readiative fluxes originating from atmospheric emissions
     lw_atmFromAtm = np.zeros(len(inState['T_atm'])) #W m^-2 To be filled with net flux from intra-atmospheric longwave emissions
     lw_surfFromAtm = 0 #W m^-2 To be filled with net downward longwave flux from the atmosphere
     for i, (Abs_i, T_i) in enumerate(zip(Abs_all[2:], inState['T_atm'])):
         lw_atmFromI, lw_surfFromI = columnRad_fromAtm(Abs_i, i, T_i)
+        # log(f'lw_atmFromI, lw_surfFromI = {lw_atmFromI}, {lw_surfFromI}')
         lw_atmFromAtm += lw_atmFromI
         lw_surfFromAtm += lw_surfFromI
 
@@ -407,8 +437,8 @@ def boxModelIter(params:dict, inState:dict, Abs_all:ArrayLike|None = None, times
     QL_lnd = evap_lnd * _L_v #W m^-2 Latent heat flux into the atmosphere over land. Precipitation all runs, off, so this is only evaporation-based. Will be tiny, but needed for closure
     QL_ocn = evap_ocn * _L_v #W m^-2 Latent heat flux into the atmosphere over ocean. Likely a significant flux since evaporation is supplied by infinite water
 
-    QH_lnd = sensibleHeat(inState['T_lnd'], inState['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over land
-    QH_ocn = sensibleHeat(inState['T_ocn'], inState['T_atm'][0], 5, _u_ref, Cp) #W m^-2 Sensible heat flux into the atmosphere over ocean
+    QH_lnd = sensibleHeat(inState['T_lnd'], inState['T_atm'][0], _u_ref, rho_surf, Cp) #W m^-2 Sensible heat flux into the atmosphere over land
+    QH_ocn = sensibleHeat(inState['T_ocn'], inState['T_atm'][0], _u_ref, rho_surf, Cp) #W m^-2 Sensible heat flux into the atmosphere over ocean
 
     ## Apply fluxes to model state
     outState = deepcopy(inState) # To be adjusted by fluxes
@@ -483,7 +513,7 @@ def writeState(states:list[dict], outDir:str, paramNum:int):
     log(f'Writing state array to {stateFile}', 'debug')
     np.savetxt(stateFile, stateArr)
 
-def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float = 1, freqA:int = 10, paramsets:list[dict[str, float]]|None = None):
+def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float = 1, freqA:int = 10, paramsets:list[dict[str, float]]|None = None, timestep:int|float = 43200):
     """
     Driver for the box model. Runs on n metaparameter sets, writing results to outDir. Currently computes absorption for every timestep, but boxModelIter() is setup so it wouldn't be hard for that to be done every m timesteps.
     """
@@ -504,7 +534,7 @@ def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float 
         while j < maxIters and needsMoreTime:
             log(f'Working on iteration {j}...')
             try:
-                newState, Abs = boxModelIter(paramset, state[j], Abs)
+                newState, Abs = boxModelIter(paramset, state[j], Abs, timestep)
             except (ArithmeticError, ValueError) as e:
                 warn('Model diverged.', RuntimeWarning, source=e)
                 needsMoreTime = False
@@ -516,10 +546,9 @@ def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float 
                 log(f'dTlnd({j}) = {dTlnd:.3f}')
                 needsMoreTime = abs(dTlnd) > equilibriumThresh
 
+                j += 1
                 if j % freqA == 0:
                     Abs = None
-
-                j += 1
 
         if j < maxIters: # Reached equilibrium before hitting maxIters
             state = state[:j] # Subset to filled data
@@ -531,4 +560,17 @@ if __name__ == '__main__':
     earth_A_ocn, earth_A_lnd = earth_A_surf * earth_fracOcn, earth_A_surf * (1 - earth_fracOcn)
     earth_g = surfGravity(earth_M, earth_r)
     earthParams = {'s0':earth_s0, 'T_stellar':earth_sT, 'A_ocn':earth_A_ocn, 'A_lnd':earth_A_lnd, 'g':earth_g, 'co2':earth_co2, 'P_surf':earth_P_surf}
-    boxModel('../cases/earthStability4', maxIters=1, paramsets=[earthParams])
+
+    mars_A_surf = np.pi * mars_r**2
+    mars_A_ocn, mars_A_lnd = mars_A_surf * mars_fracOcn, mars_A_surf * (1 - mars_fracOcn)
+    mars_g = surfGravity(mars_M, mars_r)
+    marsParams = {'s0':mars_s0, 'T_stellar':mars_sT, 'A_ocn':mars_A_ocn, 'A_lnd':mars_A_lnd, 'g':mars_g, 'co2':mars_co2, 'P_surf':mars_P_surf}
+
+    venus_A_surf = np.pi * venus_r**2
+    venus_A_ocn, venus_A_lnd = venus_A_surf * venus_fracOcn, venus_A_surf * (1 - venus_fracOcn)
+    venus_g = surfGravity(venus_M, venus_r)
+    venusParams = {'s0':venus_s0, 'T_stellar':venus_sT, 'A_ocn':venus_A_ocn, 'A_lnd':venus_A_lnd, 'g':venus_g, 'co2':venus_co2, 'P_surf':venus_P_surf}
+
+    # boxModel('../cases/earthStability_20steps', maxIters=2, paramsets=[earthParams])
+
+    boxModel('../cases/solarSystem', maxIters=200, timestep= 3600, paramsets=[earthParams, marsParams, venusParams], equilibriumThresh = 1E-4)

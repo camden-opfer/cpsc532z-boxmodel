@@ -10,6 +10,7 @@ from glob import glob
 from time import time
 import numpy as np
 from numpy.typing import ArrayLike
+import matplotlib.pyplot as plt
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
@@ -112,7 +113,7 @@ def readParams(paramFile:str) -> dict:
 
     return params
 
-def readPairs(outDir:str, paramNum:int, pairStarts:list[int]) -> tuple[dict[str, ], list[ArrayLike]]:
+def readPairs(outDir:str, paramNum:int, pairStarts:list[int]|None = None) -> tuple[dict[str, ], list[ArrayLike]]:
     """
     Reads in the state array for the simulation corresponding to paramNum and subsets it to each of the pairs corresponding to pairStarts. Returns these array subsets as elements of a list
     """
@@ -130,6 +131,9 @@ def readPairs(outDir:str, paramNum:int, pairStarts:list[int]) -> tuple[dict[str,
 
     params = readParams(paramsFile)
     state = np.loadtxt(stateFile)
+
+    if pairStarts is None:
+        pairStarts = list(range(len(state) - 1))
 
     pairs = [state[0:2]] * len(pairStarts)
     for i, pairStart in enumerate(pairStarts):
@@ -295,6 +299,42 @@ def rollout(model, sNorm, pNorm, dNorm, params, x0, nSteps, device):
             traj.append(x[0])
     return np.array(traj)
 
+def saveRollout(outDir: str, tag: str, n: int, traj, truth, sNorm):
+    """Saves full pointwise fields: (T, S) arrays for every variable at every timestep."""
+    err = traj - truth
+    outPath = os.path.join(outDir, "model", f"rollout_{tag}_sim{n}.npz")
+    np.savez(outPath,
+             pred=traj,
+             truth=truth,
+             err=err,                            # signed error
+             absErr=np.abs(err),
+             normErr=err / sNorm.std)            # error in units of training-set std
+    return outPath
+
+
+def plotRollout(path: str, varNames=None):
+    d = np.load(path)
+    T, S = d["err"].shape
+    varNames = varNames or [f"var{i}" for i in range(S)]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4))
+    im = axes[0].imshow(d["normErr"].T, aspect="auto", cmap="RdBu_r",
+                        vmin=-np.abs(d["normErr"]).max(), vmax=np.abs(d["normErr"]).max())
+    axes[0].set_yticks(range(S), varNames)
+    axes[0].set_xlabel("timestep")
+    axes[0].set_title("Error / training std")
+    fig.colorbar(im, ax=axes[0])
+
+    for i in range(S):
+        axes[1].plot(d["absErr"][:, i], label=varNames[i])
+    axes[1].set_xlabel("timestep")
+    axes[1].set_ylabel("|error|")
+    axes[1].set_yscale("log")
+    axes[1].legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(path.replace(".npz", ".png"), dpi=150)
+    plt.close(fig)
+
 ## Neural net
 class Normalizer:
     def __init__(self, x, eps=1e-8):
@@ -427,16 +467,48 @@ def main(outDir:str, trainName:str):
     #         rmse = np.sqrt(((traj - truth) ** 2).mean(0))
     #         log(f"Rollout RMSE per variable on held-out sim {n}: {rmse}")
 
-    allMetrics = []
-    for n, sim in enumerate(sims):
-        log(f'Evaluating model on sims {n}')
-        params, pairs = readPairs(outDir, n, list(range(sim - 1)))
+    allMetrics_trained = []
+    trainedSims = list(set(sims) - set(heldOutSims))
+    for n in trainedSims:
+        log(f'Evaluating model on trained sims {n}')
+        params, pairs = readPairs(outDir, n)
         pairs = np.stack(pairs)
         truth = np.concatenate([pairs[:, 0], pairs[-1:, 1]])
         traj = rollout(model, sNorm, pNorm, dNorm, params,
                         truth[0], len(truth) - 1, DEVICE)
         log('Finished rolling out the model')
         m = rolloutMetrics(traj, truth)
+
+        path = saveRollout(outDir, trainName + 'trained', n, traj, truth, sNorm)
+        plotRollout(path, varNames=["ocean", "land", "atm1", "atm2", "atm3", "atm4", "moisture"])
+
+        allMetrics_trained.append(m)
+
+        if n == 0:
+            log(f"\nRollout metrics per variable, sim {n}:")
+            np.set_printoptions(precision=3, suppress=False, linewidth=120)
+            for k, v in m.items():
+                print(f"  {k:10s}", v)
+
+    log(f"\nMean over {len(trainedSims)} sims (averaged over variables):")
+    for k in allMetrics_trained[0]:
+        vals = np.array([m[k].mean() for m in allMetrics_trained])
+        log(f"  {k:10s} mean {vals.mean():.3e} | median {np.median(vals):.3e} | worst {vals.max() if k != 'R2' else vals.min():.3e}")
+
+    allMetrics = []
+    for n in heldOutSims:
+        log(f'Evaluating model on held-out sim {n}')
+        params, pairs = readPairs(outDir, n)
+        pairs = np.stack(pairs)
+        truth = np.concatenate([pairs[:, 0], pairs[-1:, 1]])
+        traj = rollout(model, sNorm, pNorm, dNorm, params,
+                        truth[0], len(truth) - 1, DEVICE)
+        log('Finished rolling out the model')
+        m = rolloutMetrics(traj, truth)
+
+        path = saveRollout(outDir, trainName + 'held-out', n, traj, truth, sNorm)
+        plotRollout(path, varNames=["ocean", "land", "atm1", "atm2", "atm3", "atm4", "moisture"])
+
         allMetrics.append(m)
 
         if n == 0:
@@ -445,7 +517,7 @@ def main(outDir:str, trainName:str):
             for k, v in m.items():
                 print(f"  {k:10s}", v)
 
-    log(f"\nMean over {len(sims)} sims (averaged over variables):")
+    log(f"\nMean over {len(heldOutSims)} sims (averaged over variables):")
     for k in allMetrics[0]:
         vals = np.array([m[k].mean() for m in allMetrics])
         log(f"  {k:10s} mean {vals.mean():.3e} | median {np.median(vals):.3e} | worst {vals.max() if k != 'R2' else vals.min():.3e}")

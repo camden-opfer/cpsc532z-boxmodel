@@ -20,7 +20,8 @@ from utils import log, createLogger
 
 ## Logging Setup
 try:
-    logDir = os.path.dirname(__file__)
+    fileDir = os.path.dirname(__file__)
+    logDir = os.path.join(fileDir, '..', 'logs')
 except NameError:
     logDir = '..'
 logFile = os.path.join(logDir, f'log_{int(time())}.txt')
@@ -35,7 +36,7 @@ earth_r = 6.371E6 #m Authalic radius of Earth (gives the right surface area), ta
 earth_M = 5.972E24 #kg Mass of Earth, taken from https://nssdc.gsfc.nasa.gov/planetary/factsheet/earthfact.html
 earth_fracOcn = 0.708 #Dimenstionless Fraction of Earth covered in ocean
 earth_co2 = 3.9E-4 #kgkg^-1 Atmospheric CO2 concentration (ish)
-earth_pSurf = 101325 #Pa Mean sea level pressure
+earth_P_surf = 101325 #Pa Mean sea level pressure
 
 # Parameter ranges
 range_s0 = (1E2, 1E4) #W m^-2
@@ -47,9 +48,9 @@ range_co2 = (0, 1E-3) #ppm atmospheric CO2
 range_pSurf = (7E4, 1.3E5) #Pa Surface pressure
 
 # Initial conditions (vaguely Earth-like)
-init_Tatm = np.array([240., 230., 220., 200.])
-init_Tlnd = 250.
-init_Tocn = 250.
+init_Tatm = np.array([285., 230., 200., 180.])
+init_Tlnd = 285.
+init_Tocn = 285.
 init_Qsurf = 1.E-3 #kg kg^-1 Surface specific humidity
 init = {'T_lnd':init_Tlnd, 'T_ocn':init_Tocn, 'T_atm':init_Tatm, 'Q_surf':init_Qsurf}
 
@@ -77,20 +78,19 @@ _lambda_p = 3 #Dimensionless Constant defining the power decay of specific humid
 _u_ref = 5 #m s^-1 Wind speed at reference height for use in turbulent flux calculations
 
 ## Radiation
-def stefanBoltzman(T:float|ArrayLike[float]) -> float|ArrayLike[float]:
+def stefanBoltzman(T:float|ArrayLike) -> float|ArrayLike:
     """
     F = sigma * T ** 4
     """
     return sigma * T**4
 
-def layerProperties(P_bot:float|ArrayLike[float], P_top:float|ArrayLike[float], T:float|ArrayLike[float], g:float) -> tuple[float|ArrayLike[float], float|ArrayLike[float]]:
+def layerProperties(P_bot:float|ArrayLike, P_top:float|ArrayLike, T:float|ArrayLike, g:float) -> tuple[float|ArrayLike, float|ArrayLike]:
     """
     Uses the hydrostatic equation (dP/dz = -rho g) to determine the vertical thickness of atmosphere between two pressure levels. Input should satisfy p2 < p1 so that p2 is higher in the column, otherwise a negative thickness will be provided. Also returns pressure at the middle of the column.
     """
-    pBot_pa, pTop_pa = P_bot, P_top
-    pMid = (pBot_pa + pTop_pa) / 2 #Pa
+    pMid = (P_bot + P_top) / 2 #Pa
     rhoMid = pMid / (_R_d * T) #kg m^-3
-    Ls = -rhoMid * g / (pTop_pa - pBot_pa) #m
+    Ls = -(P_top - P_bot) / rhoMid * g #m
     return Ls, pMid
 
 def layerQ(Q_surf:float, P_atm:ArrayLike, lambda_p:float = _lambda_p) -> ArrayLike:
@@ -99,7 +99,7 @@ def layerQ(Q_surf:float, P_atm:ArrayLike, lambda_p:float = _lambda_p) -> ArrayLi
     """
     return Q_surf * (P_atm / P_atm[0])**lambda_p
 
-def plancksLaw(T:float|ArrayLike[float], wavelength:float|ArrayLike[float]) -> float|ArrayLike[float]:
+def plancksLaw(T:float|ArrayLike, wavelength:float|ArrayLike) -> float|ArrayLike:
     """
     Computes Planck's law to give the amount of radiation at a given wavelength. See https://topex.ucsd.edu/rs/radiation.pdf
     """
@@ -110,7 +110,7 @@ def plancksLaw(T:float|ArrayLike[float], wavelength:float|ArrayLike[float]) -> f
 hapiStarted = False
 def getAbsCoeffs(): return None
 
-def hapiInit(nu_min:int|float=100, nu_max:int|float=1E5, nu_step:int=10):
+def hapiInit(nu_min:int|float=100, nu_max:int|float=1E5, nu_step:float=0.01):
     """
     Fetches relevant data from the HITRAN API (HAPI) and prepares a function for retrieving particular values stored in 
     """
@@ -118,12 +118,12 @@ def hapiInit(nu_min:int|float=100, nu_max:int|float=1E5, nu_step:int=10):
     if not os.path.exists(hitranRoot):
         hapi.db_begin(hitranRoot)
         hapi.fetch('H2O',1,1,nu_min,nu_max)
-        hapi.fetch('CO2',1,1,nu_min,nu_max)
+        hapi.fetch('CO2',2,1,nu_min,nu_max)
     else:
         hapi.db_begin(hitranRoot)
 
     global getAbsCoeffs
-    getAbsCoeffs = functools.partial(hapi.absorptionCoefficient_Lorentz, WavenumberRange=(nu_min, nu_max), WavenumberStep=nu_step, HITRAN_units=False) # HITRAN_units=False means coefficients will be in cm^-1, as required by hapi.absorptionspectrum
+    getAbsCoeffs = functools.partial(hapi.absorptionCoefficient_Voigt, WavenumberRange=(nu_min, nu_max), WavenumberStep=nu_step, HITRAN_units=False) # HITRAN_units=False means coefficients will be in cm^-1, as required by hapi.absorptionspectrum
 
     global hapiStarted
     hapiStarted = True
@@ -137,26 +137,33 @@ def netAbs(T_emissions:float, T_atm:float, P_atm:float, L:float, co2:float, Q:fl
 
     P_atm *= paToAtm
 
-    environment_h2o = {"T": T_atm, "p": P_atm * Q}
-    environment_co2 = {"T": T_atm, "p": P_atm * co2}
+    if T_atm < 0 or T_atm > 5000:
+        raise ValueError(f'Hitran API (HAPI) requires environmental temperatures between 0K and 5000K, but was provided temperature of {T_atm:.2e}K.')
+
+    environment = {"T": T_atm, "p": P_atm}
+
+    components_h2o = ((1, 1, Q),)
+    components_co2 = ((2, 1, co2),)
+    diluent = {"air": 1.0} # NOTE Assumes Earth-like atmosphere! But at least the H2O and CO2 concentrations can be totally different
 
     # Get absorption coefficients in cm^-1
-    nu, absCoeff_h2o = getAbsCoeffs(SourceTables="H2O", Environment=environment_h2o)
-    _, absCoeff_co2 = getAbsCoeffs(SourceTables="CO2", Environment=environment_co2)
+    nu, absCoeff_h2o = getAbsCoeffs(Components=components_h2o, SourceTables="H2O", Environment=environment, Diluent=diluent)
+    _, absCoeff_co2 = getAbsCoeffs(Components=components_co2, SourceTables="CO2", Environment=environment, Diluent=diluent)
 
-    # Apply physical absorption coefficients to layer of thickness L
-    _, abs_h2o = hapi.absorptionSpectrum(nu, absCoeff_h2o, Environment={'l':L})
-    _, abs_co2 = hapi.absorptionSpectrum(nu, absCoeff_co2, Environment={'l':L})
+    # Apply physical absorption coefficients to layer of thickness L*100 (convert from m to cm)
+    _, abs_h2o = hapi.absorptionSpectrum(nu, absCoeff_h2o, Environment={'l':L*100})
+    _, abs_co2 = hapi.absorptionSpectrum(nu, absCoeff_co2, Environment={'l':L*100})
 
+    wavelengths = 1 / (nu * 100) #m Wavelength taken from wavenumbers given by Hitran in cm^-1
     Abs = np.zeros((len(T_emissions)), dtype=float)
     for i, T_emission in enumerate(T_emissions):
-        B_incoming = plancksLaw(T_emission, 1/nu) #W m^-3 sr^-1 Spectral radiance
+        B_incoming = plancksLaw(T_emission, wavelengths) #W m^-3 sr^-1 Spectral radiance
 
         Abs[i] = np.sum(B_incoming * (abs_h2o + abs_co2)) / np.sum(B_incoming) #Dimensionless Normalized absorption amount, will fall in range [0,1]
 
     return Abs
 
-def absFromComposition(P_layers:ArrayLike[float], T_layers:ArrayLike[float], T_emissions:ArrayLike[float], co2:float, Q_layers:float, g:float):
+def absFromComposition(P_layers:ArrayLike, T_layers:ArrayLike, T_emissions:ArrayLike, co2:float, Q_layers:float, g:float):
     """
     Gets the absorption coefficient of both short- and longwave radiation for each layer of the atmosphere.
     """
@@ -168,7 +175,7 @@ def absFromComposition(P_layers:ArrayLike[float], T_layers:ArrayLike[float], T_e
 
     return Abs
 
-def columnRad_fromEnd(Abs:ArrayLike[float], F:float) -> tuple[ArrayLike[float],float]:
+def columnRad_fromEnd(Abs:ArrayLike, F:float) -> tuple[ArrayLike,float]:
     """
     Computes radiative fluxes per layer based on their absorbancy fractions and the initial flux hitting the layer represented by element 0 of A. Returns this as an array, and also returns a float representing the outgoing flux after all the layers.
     """
@@ -176,15 +183,15 @@ def columnRad_fromEnd(Abs:ArrayLike[float], F:float) -> tuple[ArrayLike[float],f
 
     flux_cumPenetrateDown = cumPenetrateDown * F #W m^-2 Flux penetrating each layer
     flux_cumDown = np.append(flux_cumPenetrateDown[::-1], F)[::-1] #W m^-2 Adds s0 as 0th element, moving the rest down. Now represents fluxes in and out of each layer
-    flux_byLayer = flux_cumDown[1:] - flux_cumDown[:-1] #W m^-2 Flux absorbed by each layer
+    flux_byLayer = flux_cumDown[:-1] - flux_cumDown[1:] #W m^-2 Flux absorbed by each layer
 
-    return flux_byLayer, flux_cumPenetrateDown[-1]
+    return flux_byLayer, flux_cumPenetrateDown[-1] # TODO Log full in/out fluxes to confirm this equation is making sense
 
-def columnRad_fromAtm(Abs:ArrayLike[float], i:int, T_i:float) -> tuple[ArrayLike[float],float]:
+def columnRad_fromAtm(Abs:ArrayLike, i:int, T_i:float) -> tuple[ArrayLike,float]:
     """
     Computes the net latent heat flux at each level of the atmosphere caused by the ith layer, which has temperature T_i. Also returns the radiation emitted by layer i that is incident on the surface. Since the surface is assumed to be a perfect emitter of longwave(-ish) radiation, Kirchoff's Law says it will also fully absorb this flux, simplifying things considerably.
     """
-    lw_eachDirection = stefanBoltzman(T_i)
+    lw_eachDirection = stefanBoltzman(T_i) # TODO Apply Kirchoff's law here too, by having the atmosphere be a greybody
 
     if i > 0:
         bot, lw_toSurf = columnRad_fromEnd(Abs[:i], lw_eachDirection)
@@ -233,7 +240,7 @@ def moistGasConstant(Q:float|ArrayLike, R_d:float = _R_d, R_v:float = _R_v) -> f
     """
     return (1 - Q) * R_d + Q * R_v
 
-def idealGasLaw(P:ArrayLike[float]|float|None = None, rho:ArrayLike[float]|float|None = None, T:ArrayLike[float]|float|None = None, Q:ArrayLike[float]|float|None = None, R_d:float = _R_d, R_v:float = _R_v) -> ArrayLike[float]|float:
+def idealGasLaw(P:ArrayLike|float|None = None, rho:ArrayLike|float|None = None, T:ArrayLike|float|None = None, Q:ArrayLike|float|None = None, R_d:float = _R_d, R_v:float = _R_v) -> ArrayLike|float:
     """
     Applies the ideal gas law, P = rho R_moist T, to find the missing variable.
     """
@@ -270,9 +277,15 @@ def evaporation(T_surf:float, P_surf:float, Q_surf:float, u_ref:float, rho:float
         beta = beta_ocn #Dimensionless
     C_E = _C_H * beta #Dimensionless
 
-    q_s = satVapourPressure(T_surf, P_surf) #kg kg^-1
+    q_sat = satVapourPressure(T_surf, P_surf) #kg kg^-1
 
-    return Cp * rho * C_E * u_ref * (q_s - Q_surf)
+    # TODO Figure out why evaporation is negative. From current test, q_sat = 8.58e-05, Q_surf = 1e-3, and Evap coeff is 9 (E-3 for land)
+    log(f'dQ = q_sat ({q_sat:.2e}) - Q_surf ({Q_surf:.2e})')
+    log(f'Evap coeff = {Cp * rho * C_E * u_ref:.2e}')
+
+    E = Cp * rho * C_E * u_ref * (q_sat - Q_surf)
+
+    return max(0, E)
 
 def precipitation(T_atm:ArrayLike, Q_surf:float, P_atm:ArrayLike, g:float, r_c:float=0.7, tau_c:float = 43200, lambda_p:float = _lambda_p) -> float:
     """
@@ -286,12 +299,12 @@ def precipitation(T_atm:ArrayLike, Q_surf:float, P_atm:ArrayLike, g:float, r_c:f
 
     W_star = 1/g * np.trapezoid(q_star, P_atm) #kg m^-2
 
-    P = max(0, W - r_c * W_star)/tau_c #kg m^-2 s^-1
+    P = (W - r_c * W_star) / tau_c #kg m^-2 s^-1
 
-    return P
+    return max(0, P)
 
 ## Case setup
-def surfGravity(M:float|ArrayLike[float], r:float|ArrayLike[float]) -> float|ArrayLike[float]:
+def surfGravity(M:float|ArrayLike, r:float|ArrayLike) -> float|ArrayLike:
     """
     Get's surface gravity based on planetary mass and the gravitational shell theorem (g = GM/r**2). Used in the hydrostatic equation when determining atmospheric thickness. Output is in m s^-2.
     """
@@ -334,7 +347,7 @@ def monteCarloParams(n:int = 1) -> dict[str, float]|list[dict[str, float]]:
 
     return params
 
-def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike[float]:
+def makeLayers(P_surf:float, nLayers:int=4, pFactor:float=0.75) -> ArrayLike:
     """
     Makes nLayers layers spaced in pressure by a factor of pFactor, which must be in the range (0,1). Returns the thickness and mean pressure of each layer.
     """
@@ -407,10 +420,10 @@ def boxModelIter(params:dict, inState:dict, Abs_all:ArrayLike|None = None, times
 
     # Surface fluxes
     netHeat_lnd = sw_lndIn + lw_surfFromAtm + QH_lnd + QL_lnd - lw_lndUp #W m^-2 Net heat flux into land
-    deltaT_lnd = netHeat_lnd * Cp_lnd * timestep #K Change in temperature at end of timestep due to net heat fluxes
+    deltaT_lnd = netHeat_lnd / Cp_lnd * timestep #K Change in temperature at end of timestep due to net heat fluxes
 
     netHeat_ocn = sw_ocnIn + lw_surfFromAtm + QH_ocn + QL_ocn - lw_ocnUp #W m^-2 Net heat flux into land
-    deltaT_ocn = netHeat_ocn * Cp_ocn * timestep #K Change in temperature at end of timestep due to net heat fluxes
+    deltaT_ocn = netHeat_ocn / Cp_ocn * timestep #K Change in temperature at end of timestep due to net heat fluxes
 
     sw_atmUp = (sw_atmUpLnd * params['A_lnd'] + sw_atmUpOcn * params['A_ocn']) / A_tot #W m^-2 Weighted average heat flux from upwelling (reflected) shortwave radiation
     lw_atmUp = (lw_atmUpLnd * params['A_lnd'] + lw_atmUpOcn * params['A_ocn']) / A_tot #W m^-2 Weighted average heat flux from upwelling (terrestrially emitted) longwave radiation
@@ -424,12 +437,24 @@ def boxModelIter(params:dict, inState:dict, Abs_all:ArrayLike|None = None, times
 
     deltaW = (moistureFlux_lnd * params['A_lnd'] + moistureFlux_ocn * params['A_ocn']) / A_tot #kg m^-2 s^-1 Net flux of moisture into the atmosphere
     deltaQ_surf = deltaW * timestep * params['g'] * (_lambda_p + 1) / params['P_surf'] #kg kg^-1 (kgm^-2s^-1 s ms^-2 / kgm^-1s^-2) Change in surface specific humidity based on net flux (P - E). This step comes from solving for Q_surf in W = Q_surf * P_surf / (g * (lambda_p + 1))
+    deltaQ_surf = max(-inState['Q_surf'], deltaQ_surf) # Avoid removing more moisture than there is
+
+    # Log individual fluxes for debugging (mostly useful for figuring out stability)
+    log(f'netHeat_lnd ({netHeat_lnd:.2e}) = sw_lndIn ({sw_lndIn:.2e}) + lw_surfFromAtm ({lw_surfFromAtm:.2e}) + QH_lnd ({QH_lnd:.2e}) + QL_lnd ({QL_lnd:.2e}) - lw_lndUp ({lw_lndUp:.2e})', 'debug')
+    log(f'netHeat_ocn ({netHeat_ocn:.2e}) = sw_ocnIn ({sw_ocnIn:.2e}) + lw_surfFromAtm ({lw_surfFromAtm:.2e}) + QH_ocn ({QH_ocn:.2e}) + QL_ocn ({QL_ocn:.2e}) - lw_ocnUp ({lw_ocnUp:.2e})', 'debug')
+    log(f'netHeat_atm[0] ({netHeat_atm[0]:.2e}) = sw_atmDown ({sw_atmDown[0]:.2e}) + sw_atmUp ({sw_atmUp[0]:.2e}) + lw_atmUp ({lw_atmUp[0]:.2e}) + lw_atmFromAtm ({lw_atmFromAtm[0]:.2e}) + QH_atm ({QH_atm:.2e}) + QL_atm ({QL_atm:.2e})', 'debug')
+    log(f"deltaQ_surf ({deltaQ_surf:.2e}) = deltaW ({deltaW:.2e}) * timestep ({timestep:.2e}) * params['g'] ({params['g']:.2e}) * (_lambda_p ({_lambda_p:.2e}) + 1) / params['P_surf'] ({params['P_surf']:.2e})", 'debug')
 
     # Apply fluxes
     outState['T_lnd'] += deltaT_lnd
     outState['T_ocn'] += deltaT_ocn
     outState['T_atm'] += deltaT_atm
     outState['Q_surf'] += deltaQ_surf
+
+    log(f'deltaT_lnd = {deltaT_lnd}', 'debug')
+    log(f'deltaT_ocn = {deltaT_ocn}', 'debug')
+    log(f'deltaT_atm = {deltaT_atm}', 'debug')
+    log(f'deltaQ_surf = {deltaQ_surf}', 'debug')
 
     return outState, Abs_all
 
@@ -440,13 +465,13 @@ def writeParams(params:dict, outDir:str, paramNum:int):
     outFile = os.path.join(outDir, f'params{paramNum}.txt')
     with open(outFile, 'w', encoding='UTF-8') as f:
         for key, val in params.items():
-            f.write(f'{key}: {val}')
+            f.write(f'{key}: {val}\n')
 
 def writeState(states:list[dict], outDir:str, paramNum:int):
     """
     Writes files for each variable in the model state.
     """
-    stateArr = np.zeros((len(states), 3 + len(states['T_atm'])), dtype=float)
+    stateArr = np.zeros((len(states), 3 + len(states[0]['T_atm'])), dtype=float)
 
     for i, state in enumerate(states):
         stateArr[i, 0] = state['T_lnd']
@@ -455,17 +480,20 @@ def writeState(states:list[dict], outDir:str, paramNum:int):
         stateArr[i, 3:] = state['T_atm']
 
     stateFile = os.path.join(outDir, f'state{paramNum}_{len(states)}.dat')
+    log(f'Writing state array to {stateFile}', 'debug')
     np.savetxt(stateFile, stateArr)
 
-def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float = 1, freqA:int = 10):
+def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float = 1, freqA:int = 10, paramsets:list[dict[str, float]]|None = None):
     """
     Driver for the box model. Runs on n metaparameter sets, writing results to outDir. Currently computes absorption for every timestep, but boxModelIter() is setup so it wouldn't be hard for that to be done every m timesteps.
     """
     os.makedirs(outDir, exist_ok = True)
 
-    paramsets = monteCarloParams(n)
+    if paramsets is None:
+        paramsets = monteCarloParams(n)
 
     for i, paramset in enumerate(paramsets):
+        log(f'Creating timeseries with paramset {paramset}', 'debug')
         writeParams(paramset, outDir, i)
 
         state = [deepcopy(init)] * (maxIters + 1)
@@ -477,7 +505,7 @@ def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float 
             log(f'Working on iteration {j}...')
             try:
                 newState, Abs = boxModelIter(paramset, state[j], Abs)
-            except ArithmeticError as e:
+            except (ArithmeticError, ValueError) as e:
                 warn('Model diverged.', RuntimeWarning, source=e)
                 needsMoreTime = False
             else:
@@ -485,7 +513,7 @@ def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float 
                 state[j+1] = newState
 
                 dTlnd = state[j+1]['T_lnd'] - state[j]['T_lnd']
-                log(f'dTlnd({j}) = {dTlnd}')
+                log(f'dTlnd({j}) = {dTlnd:.3f}')
                 needsMoreTime = abs(dTlnd) > equilibriumThresh
 
                 if j % freqA == 0:
@@ -499,4 +527,8 @@ def boxModel(outDir:str, n:int = 1, maxIters:int = 200, equilibriumThresh:float 
         writeState(state, outDir, i)
 
 if __name__ == '__main__':
-    boxModel('../../test1', maxIters=2)
+    earth_A_surf = np.pi * earth_r**2
+    earth_A_ocn, earth_A_lnd = earth_A_surf * earth_fracOcn, earth_A_surf * (1 - earth_fracOcn)
+    earth_g = surfGravity(earth_M, earth_r)
+    earthParams = {'s0':earth_s0, 'T_stellar':earth_sT, 'A_ocn':earth_A_ocn, 'A_lnd':earth_A_lnd, 'g':earth_g, 'co2':earth_co2, 'P_surf':earth_P_surf}
+    boxModel('../cases/earthStability4', maxIters=1, paramsets=[earthParams])

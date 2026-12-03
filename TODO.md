@@ -6,9 +6,9 @@ December 1
 - ~~Function to randomly choose timeseries, timestep pairs to train on~~
 
 December 2
-- Write out big array to train on? At least record subsets used
-- Function to train NN from above timestep pairs. Save out NN params
-- Function to evaluate NN. Read in withheld timestep pairs using the record of what subset *was* used in training
+- ~~Write out big array to train on? At least record subsets used~~
+- ~~Function to train NN from above timestep pairs. Save out NN params~~
+- ~~Function to evaluate NN. Read in withheld timestep pairs using the record of what subset *was* used in training~~
 - When running full codebase on Fir/Trillium, will need to run `hitranInit()` on login node to use internet for data retrieval. Also will want venv matching laptop one
 
 ### Open Questions

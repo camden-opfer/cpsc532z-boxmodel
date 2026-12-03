@@ -10,7 +10,7 @@ from typing import Sequence
 from logging import Logger as _Logger
 from logging import INFO as _INFO
 
-def createLogger(logFile:str|None = None, loggerName:str = __name__, propagatedLoggerNames:Sequence[str]|None = None) -> _Logger:
+def createLogger(logFile:str|None = None, loggerName:str = 'boxModel', propagatedLoggerNames:Sequence[str]|None = None) -> _Logger:
     """
     Uses the logging package to create a logger, which also handles warnings and errors. Optionally, write logs to a file, and/or propagate other loggers to this new logger.
 
@@ -18,7 +18,7 @@ def createLogger(logFile:str|None = None, loggerName:str = __name__, propagatedL
 
     :param logFile: A file to which the log is written. Default is None, so output is only printed to the terminal.
     :type logFile: str or None, optional
-    :param loggerName: The name of the created logger. Default is __name__, a built-in variable.
+    :param loggerName: The name of the created logger. Default for this project is 'boxModel'.
     :type loggerName: str, optional
     :param propagatedLoggerNames: A sequence of additional loggers to propagate into this new one.
     :type propagatedLoggerNames: Sequence[str] or None, optional
@@ -109,15 +109,15 @@ def createLogger(logFile:str|None = None, loggerName:str = __name__, propagatedL
 
     return logger
 
-def log(message:str|Exception, logLevel:int|str=_INFO, loggerName:str=__name__):
+def log(message:str|Exception, logLevel:int|str=_INFO, loggerName:str='boxModel'):
     """
     Logs a message, either by printing (if no logger of the provided name exists) or by logging with a specified severity level.
 
     :param message: The message to log. If an exception (usually in a try/except clause), traceback information will be retained.
     :type message: str or Exception
-    :param logLevel: Severity of logged item. In order of importance, should be one of 'debug', 'info', 'warning', 'error', or 'critical'. These strings will be mapped to their corresponding integer levels, or you can provide an integer (e.g. logging.DEBUF or logging.WARNING). Default is logging.INFO.
+    :param logLevel: Severity of logged item. In order of importance, should be one of 'debug', 'info', 'warning', 'error', or 'critical'. These strings will be mapped to their corresponding integer levels, or you can provide an integer (e.g. logging.DEBUG or logging.WARNING). Default is logging.INFO.
     :type logLevel: int or str, optional
-    :param loggerName: The internal name of the logger to use. Default is __name__, a built-in variable.
+    :param loggerName: The internal name of the logger to use. Default for this project is 'boxModel'.
     :str loggerName: str, optional
     """
     import logging
